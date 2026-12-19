@@ -1,0 +1,258 @@
+"""ShieldMask local web server.
+
+Privacy guarantee: All OCR, QR detection, face/portrait detection, and masking
+happen strictly in memory on this machine. No uploaded files are saved to disk
+or sent to any external service.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+import webbrowser
+from threading import Timer
+from typing import Any, Dict, List
+
+import cv2
+from flask import Flask, Response, jsonify, request, send_from_directory
+from PIL import Image, ImageOps
+
+from redactor.detector import HAS_WINOCR, detect_sensitive_regions, verify_redacted_image
+from redactor.masker import apply_redactions, encode_clean_image, extract_metadata_summary
+from redactor.pdf_utils import get_pdf_page_count, images_to_pdf_bytes, is_pdf_bytes, render_pdf_page
+from redactor.sample_gen import generate_sample_image
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+
+app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="/static")
+app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024  # 25 MB upload limit
+
+
+def _pil_to_data_url(img: Image.Image, fmt: str = "PNG") -> str:
+    raw, mime = encode_clean_image(img, fmt=fmt, quality=94)
+    encoded = base64.b64encode(raw).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def _data_url_to_pil(data_url: str) -> Image.Image:
+    if "," in data_url:
+        _, b64 = data_url.split(",", 1)
+    else:
+        b64 = data_url
+    raw = base64.b64decode(b64)
+    img = Image.open(io.BytesIO(raw))
+    img = ImageOps.exif_transpose(img)
+    return img.convert("RGB")
+
+
+def _load_image_from_bytes(raw_bytes: bytes, page: int = 0) -> tuple[Image.Image, int, bool]:
+    if is_pdf_bytes(raw_bytes):
+        img, total = render_pdf_page(raw_bytes, page_index=page, dpi=200)
+        return img, total, True
+    img = Image.open(io.BytesIO(raw_bytes))
+    img = ImageOps.exif_transpose(img)
+    return img.convert("RGB"), 1, False
+
+
+def _resize_if_huge(img: Image.Image, max_side: int = 2000) -> Image.Image:
+    w, h = img.size
+    if max(w, h) <= max_side:
+        return img
+    scale = max_side / float(max(w, h))
+    return img.resize((int(round(w * scale)), int(round(h * scale))), Image.Resampling.LANCZOS)
+
+
+def _parse_keywords(raw: str) -> List[str]:
+    if not raw:
+        return []
+    return [k.strip() for k in raw.replace("\n", ",").split(",") if k.strip()]
+
+
+@app.route("/")
+def index():
+    return send_from_directory(STATIC_DIR, "index.html")
+
+
+@app.route("/favicon.ico")
+def favicon():
+    return ("", 204)
+
+
+@app.route("/api/health")
+def health():
+    return jsonify(
+        {
+            "status": "ok",
+            "local_only": True,
+            "ocr_available": HAS_WINOCR,
+            "ocr_engine": "Windows Offline OCR (WinRT)" if HAS_WINOCR else "unavailable",
+            "opencv_version": cv2.__version__,
+            "pdf_support": True,
+        }
+    )
+
+
+@app.route("/api/sample/<kind>")
+def sample(kind: str):
+    if kind not in ("classic", "epan", "aadhaar", "document"):
+        kind = "classic"
+    img = generate_sample_image(kind)  # type: ignore[arg-type]
+    detection = detect_sensitive_regions(img)
+    fname_map = {
+        "classic": "sample_classic_pan.png",
+        "epan": "sample_epan.png",
+        "aadhaar": "sample_aadhaar.png",
+        "document": "sample_kyc_form.png",
+    }
+    return jsonify(
+        {
+            "filename": fname_map[kind],
+            "is_pdf": False,
+            "page": 0,
+            "page_count": 1,
+            "image_data_url": _pil_to_data_url(img, "PNG"),
+            "metadata": {"has_exif": False, "exif_tags": 0, "info_keys": [], "format": "PNG", "mode": "RGB"},
+            **detection,
+        }
+    )
+
+
+@app.route("/api/detect", methods=["POST"])
+def detect():
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded."}), 400
+    f = request.files["file"]
+    if not f or not f.filename:
+        return jsonify({"error": "Empty filename."}), 400
+
+    raw_bytes = f.read()
+    if not raw_bytes:
+        return jsonify({"error": "Uploaded file is empty."}), 400
+
+    try:
+        page = int(request.form.get("page", "0"))
+    except ValueError:
+        page = 0
+
+    custom_keywords = _parse_keywords(request.form.get("custom_keywords", ""))
+    custom_regex = request.form.get("custom_regex", "").strip()
+    mask_all_numbers = request.form.get("mask_all_numbers", "true").lower() not in ("false", "0", "no")
+
+    try:
+        meta = {"has_exif": False, "exif_tags": 0, "info_keys": [], "format": "PDF", "mode": "RGB"}
+        if not is_pdf_bytes(raw_bytes):
+            meta = extract_metadata_summary(raw_bytes)
+        img, page_count, is_pdf = _load_image_from_bytes(raw_bytes, page=page)
+        img = _resize_if_huge(img, max_side=2000)
+    except Exception as exc:
+        return jsonify({"error": f"Could not read file: {exc}"}), 400
+
+    detection = detect_sensitive_regions(
+        img,
+        custom_keywords=custom_keywords,
+        custom_regex=custom_regex,
+        mask_all_numbers=mask_all_numbers,
+    )
+
+    return jsonify(
+        {
+            "filename": f.filename,
+            "is_pdf": is_pdf,
+            "page": max(0, min(page, page_count - 1)),
+            "page_count": page_count,
+            "image_data_url": _pil_to_data_url(img, "PNG"),
+            "metadata": meta,
+            **detection,
+        }
+    )
+
+
+@app.route("/api/verify", methods=["POST"])
+def verify():
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    image_b64 = payload.get("image_data_url", "")
+    regions = payload.get("regions", [])
+    if not image_b64:
+        return jsonify({"error": "Missing image data."}), 400
+
+    try:
+        img = _data_url_to_pil(image_b64)
+    except Exception as exc:
+        return jsonify({"error": f"Invalid image data: {exc}"}), 400
+
+    redacted = apply_redactions(
+        img,
+        regions=regions,
+        style=str(payload.get("style", "blackout")),
+        show_labels=bool(payload.get("show_labels", True)),
+        partial_pan=bool(payload.get("partial_pan", False)),
+        force_qr_blackout=bool(payload.get("force_qr_blackout", True)),
+        padding_px=int(payload.get("padding_px", 4)),
+    )
+
+    audit = verify_redacted_image(redacted, regions)
+    audit["redacted_data_url"] = _pil_to_data_url(redacted, "PNG")
+    return jsonify(audit)
+
+
+@app.route("/api/export", methods=["POST"])
+def export_file():
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    image_b64 = payload.get("image_data_url", "")
+    regions = payload.get("regions", [])
+    export_fmt = str(payload.get("format", "png")).lower()
+    base_name = os.path.splitext(os.path.basename(str(payload.get("filename", "document"))))[0]
+    safe_base = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in base_name) or "document"
+
+    if not image_b64:
+        return jsonify({"error": "Missing image data."}), 400
+
+    try:
+        img = _data_url_to_pil(image_b64)
+    except Exception as exc:
+        return jsonify({"error": f"Invalid image data: {exc}"}), 400
+
+    redacted = apply_redactions(
+        img,
+        regions=regions,
+        style=str(payload.get("style", "blackout")),
+        show_labels=bool(payload.get("show_labels", True)),
+        partial_pan=bool(payload.get("partial_pan", False)),
+        force_qr_blackout=bool(payload.get("force_qr_blackout", True)),
+        padding_px=int(payload.get("padding_px", 4)),
+    )
+
+    if export_fmt == "pdf":
+        data = images_to_pdf_bytes([redacted], jpeg_quality=93)
+        mime = "application/pdf"
+        out_name = f"{safe_base}_masked.pdf"
+    elif export_fmt in ("jpg", "jpeg"):
+        data, mime = encode_clean_image(redacted, fmt="JPEG", quality=92)
+        out_name = f"{safe_base}_masked.jpg"
+    elif export_fmt == "webp":
+        data, mime = encode_clean_image(redacted, fmt="WEBP", quality=92)
+        out_name = f"{safe_base}_masked.webp"
+    else:
+        data, mime = encode_clean_image(redacted, fmt="PNG")
+        out_name = f"{safe_base}_masked.png"
+
+    return Response(
+        data,
+        mimetype=mime,
+        headers={
+            "Content-Disposition": f'attachment; filename="{out_name}"',
+            "X-Metadata-Stripped": "true",
+        },
+    )
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "5000"))
+    host = "127.0.0.1"
+    url = f"http://{host}:{port}"
+    print(f"ShieldMask running locally at {url} (100% offline processing)")
+    if os.environ.get("NO_BROWSER") != "1":
+        Timer(1.0, lambda: webbrowser.open(url)).start()
+    app.run(host=host, port=port, debug=False)
