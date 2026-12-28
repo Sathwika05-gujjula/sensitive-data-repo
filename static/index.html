@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ShieldMask — Pre-Upload Sensitive Data Masker</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
 </head>
 <body>
   <div class="app-shell">
@@ -31,6 +31,12 @@
         <button class="btn btn-ghost" id="btnRedo" title="Redo (Ctrl+Y)" disabled>Redo</button>
         <button class="btn btn-secondary" id="btnUploadNew">Upload File</button>
         <input type="file" id="fileInput" accept="image/*,.pdf" hidden />
+        <button class="btn btn-secondary" id="btnCopySafe" title="Copy masked image to clipboard — press Ctrl+V on any website" disabled>
+          Copy Image
+        </button>
+        <button class="btn btn-emerald" id="btnDirectUploadOpen" title="Upload masked copy directly to a website URL" disabled>
+          Upload to Site
+        </button>
         <div class="export-group">
           <select id="exportFormat" class="select-compact" aria-label="Export format">
             <option value="png">PNG (Lossless)</option>
@@ -111,11 +117,23 @@
           <button class="btn btn-secondary btn-full" id="btnRescan" disabled>Re-scan Document</button>
         </section>
 
+        <section class="panel-section">
+          <h3 class="section-title">Language &amp; OCR</h3>
+          <select id="optOcrLang" class="text-input select-full" aria-label="OCR language">
+            <option value="auto">Auto (All Installed + Regional)</option>
+          </select>
+          <p class="section-hint" id="langHint">Supports Unicode numerals (Hindi, Tamil, Telugu, Kannada, Malayalam, Bengali, Gujarati, Punjabi, Odia, Urdu) + bilingual name masking.</p>
+        </section>
+
         <section class="panel-section meta-section">
           <h3 class="section-title">Privacy Shield Status</h3>
           <div class="meta-item">
             <span>EXIF / GPS metadata</span>
             <span class="badge badge-ok" id="metaExifBadge">Stripped on export</span>
+          </div>
+          <div class="meta-item">
+            <span>Face / Photo AI</span>
+            <span class="badge badge-info" id="faceEngineBadge">Checking…</span>
           </div>
           <div class="meta-item">
             <span>OCR Engine</span>
@@ -135,6 +153,10 @@
           <div class="tool-group">
             <button class="tool-btn active" data-tool="select" id="toolSelect" title="Select, move, or resize masks">Select / Move</button>
             <button class="tool-btn" data-tool="draw" id="toolDraw" title="Drag on the image to draw a custom redaction box">+ Draw Mask</button>
+          </div>
+          <div class="tool-group">
+            <button class="tool-btn" id="btnRotateCCW" title="Rotate 90° left and re-scan" disabled>↺ 90°</button>
+            <button class="tool-btn" id="btnRotateCW" title="Rotate 90° right and re-scan" disabled>↻ 90°</button>
           </div>
           <div class="tool-group pdf-nav hidden" id="pdfNav">
             <button class="tool-btn" id="btnPrevPage">‹ Prev</button>
@@ -221,8 +243,56 @@
     </main>
   </div>
 
+  <div class="modal-backdrop hidden" id="uploadModal" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="uploadModalTitle">Upload Safe Masked Copy to Website</h3>
+        <button class="icon-btn" id="btnCloseModal" aria-label="Close">✕</button>
+      </div>
+      <p class="section-hint">
+        Only the <strong>masked, metadata-free copy</strong> is sent — never your original document. A security check runs automatically before uploading.
+      </p>
+      <label class="field-label">Destination Upload URL</label>
+      <input type="url" id="duUrl" class="text-input" placeholder="https://example.com/api/upload" />
+
+      <div class="modal-row">
+        <div>
+          <label class="field-label">Method</label>
+          <select id="duMethod" class="text-input select-full">
+            <option value="POST">POST</option>
+            <option value="PUT">PUT</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">Form Field Name</label>
+          <input type="text" id="duField" class="text-input" value="file" />
+        </div>
+        <div>
+          <label class="field-label">Format</label>
+          <select id="duFormat" class="text-input select-full">
+            <option value="png">PNG</option>
+            <option value="jpg">JPG</option>
+            <option value="webp">WEBP</option>
+            <option value="pdf">PDF</option>
+          </select>
+        </div>
+      </div>
+
+      <label class="field-label">Optional Authorization Header (not stored)</label>
+      <input type="text" id="duAuth" class="text-input" placeholder="Bearer your_token (optional)" />
+
+      <div class="audit-result hidden" id="duResult"></div>
+
+      <div class="modal-actions">
+        <button class="btn btn-secondary" id="btnCopySafeModal">Copy Image (Ctrl+V)</button>
+        <button class="btn btn-primary" id="btnDirectUploadSend">Verify &amp; Upload Now</button>
+        <button class="btn btn-danger hidden" id="btnDirectUploadForce">Upload Anyway</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

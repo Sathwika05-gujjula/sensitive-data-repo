@@ -108,12 +108,14 @@ def apply_redactions(
         if not r.get("enabled", True):
             continue
         category = str(r.get("category", "custom"))
-        extra_x = 4 if category in ("pan", "aadhaar", "number", "dob", "phone") else 0
+        extra_x = 5 if category in ("pan", "aadhaar", "number", "dob", "phone") else 1
+        # Extra vertical pad protects tall ascenders and regional matras (Hindi, Tamil, Telugu, etc.)
+        extra_y = 3 if category in ("name", "father_name", "pan", "aadhaar", "number", "dob", "phone", "email") else 1
         box_raw = _clamp_box(
             float(r.get("x", 0)) - padding_px - extra_x,
-            float(r.get("y", 0)) - padding_px,
+            float(r.get("y", 0)) - padding_px - extra_y,
             float(r.get("w", 0)) + (padding_px + extra_x) * 2,
-            float(r.get("h", 0)) + padding_px * 2,
+            float(r.get("h", 0)) + (padding_px + extra_y) * 2,
             img_w,
             img_h,
         )
@@ -149,28 +151,30 @@ def apply_redactions(
 
     if show_labels and applied_boxes:
         draw = ImageDraw.Draw(out)
+        # Pass 1: crisp borders on blackout boxes so overlapping regions look tidy
         for x1, y1, x2, y2, category, meta in applied_boxes:
-            region_style, tag = meta.split("|", 1)
-            bw, bh = x2 - x1, y2 - y1
-            if bw < 38 or bh < 16:
-                continue
-
-            if region_style == "blackout":
-                # Clean crisp border + light badge text
+            region_style, _ = meta.split("|", 1)
+            if region_style == "blackout" and (x2 - x1) >= 24 and (y2 - y1) >= 12:
                 accent = (
                     (239, 68, 68)
                     if category == "qr"
                     else (56, 189, 248)
                     if category == "photo"
+                    else (251, 191, 36)
+                    if category in ("aadhaar", "number")
                     else (148, 163, 184)
                 )
                 draw.rectangle([x1, y1, x2 - 1, y2 - 1], outline=accent, width=2)
-                text_color = (241, 245, 249)
-            else:
-                # Subtle dark pill inside blurred/pixelated box
-                text_color = (255, 255, 255)
 
-            font_size = max(10, min(22, int(bh * 0.38), int((bw * 0.85) / max(1, len(tag)) * 1.45)))
+        # Pass 2: labels centered cleanly on top (never clipped by a neighbor mask)
+        for x1, y1, x2, y2, category, meta in applied_boxes:
+            region_style, tag = meta.split("|", 1)
+            bw, bh = x2 - x1, y2 - y1
+            if bw < 42 or bh < 18:
+                continue
+
+            text_color = (241, 245, 249) if region_style == "blackout" else (255, 255, 255)
+            font_size = max(10, min(22, int(bh * 0.36), int((bw * 0.84) / max(1, len(tag)) * 1.42)))
             font = _load_tag_font(font_size)
             bbox = draw.textbbox((0, 0), tag, font=font)
             tw = bbox[2] - bbox[0]

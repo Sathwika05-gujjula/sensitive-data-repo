@@ -74,6 +74,24 @@
     btnUndo: document.getElementById("btnUndo"),
     btnRedo: document.getElementById("btnRedo"),
     btnUploadNew: document.getElementById("btnUploadNew"),
+    btnCopySafe: document.getElementById("btnCopySafe"),
+    btnDirectUploadOpen: document.getElementById("btnDirectUploadOpen"),
+    btnRotateCCW: document.getElementById("btnRotateCCW"),
+    btnRotateCW: document.getElementById("btnRotateCW"),
+    optOcrLang: document.getElementById("optOcrLang"),
+    langHint: document.getElementById("langHint"),
+    faceEngineBadge: document.getElementById("faceEngineBadge"),
+    uploadModal: document.getElementById("uploadModal"),
+    btnCloseModal: document.getElementById("btnCloseModal"),
+    duUrl: document.getElementById("duUrl"),
+    duMethod: document.getElementById("duMethod"),
+    duField: document.getElementById("duField"),
+    duFormat: document.getElementById("duFormat"),
+    duAuth: document.getElementById("duAuth"),
+    duResult: document.getElementById("duResult"),
+    btnCopySafeModal: document.getElementById("btnCopySafeModal"),
+    btnDirectUploadSend: document.getElementById("btnDirectUploadSend"),
+    btnDirectUploadForce: document.getElementById("btnDirectUploadForce"),
     btnDropSelect: document.getElementById("btnDropSelect"),
     fileInput: document.getElementById("fileInput"),
     exportFormat: document.getElementById("exportFormat"),
@@ -174,11 +192,29 @@
       const res = await fetch("/api/health");
       const data = await res.json();
       if (data.ocr_available) {
-        el.ocrEngineBadge.textContent = "WinRT Offline";
+        const langs = data.ocr_languages || [];
+        el.ocrEngineBadge.textContent = langs.length > 1 ? `WinRT (${langs.length} langs)` : "WinRT Offline";
         el.ocrEngineBadge.className = "badge badge-ok";
+        // Populate installed languages cleanly
+        el.optOcrLang.innerHTML = `<option value="auto">Auto (All Installed + Regional)</option>`;
+        for (const tag of langs) {
+          const opt = document.createElement("option");
+          opt.value = tag;
+          opt.textContent = tag;
+          el.optOcrLang.appendChild(opt);
+        }
+        el.langHint.textContent =
+          `Installed OCR: ${langs.join(", ") || "default"}. Unicode digits & bilingual regional name masking are always active.`;
       } else {
         el.ocrEngineBadge.textContent = "Fallback Mode";
         el.ocrEngineBadge.className = "badge badge-warn";
+      }
+      if (data.yunet_face_detector) {
+        el.faceEngineBadge.textContent = "YuNet AI ON";
+        el.faceEngineBadge.className = "badge badge-ok";
+      } else {
+        el.faceEngineBadge.textContent = "Contour Mode";
+        el.faceEngineBadge.className = "badge badge-warn";
       }
     } catch {
       el.ocrEngineBadge.textContent = "Offline Error";
@@ -211,6 +247,7 @@
       fd.append("custom_keywords", el.customKeywords.value.trim());
       fd.append("custom_regex", el.customRegex.value.trim());
       fd.append("mask_all_numbers", String(el.optMaskNumbers.checked));
+      fd.append("ocr_lang", el.optOcrLang.value || "auto");
 
       const res = await fetch("/api/detect", { method: "POST", body: fd });
       const data = await res.json();
@@ -258,6 +295,10 @@
         el.dropzone.classList.add("hidden");
         el.canvasWrap.classList.remove("hidden");
         el.btnExport.disabled = false;
+        el.btnCopySafe.disabled = false;
+        el.btnDirectUploadOpen.disabled = false;
+        el.btnRotateCCW.disabled = false;
+        el.btnRotateCW.disabled = false;
         el.btnVerify.disabled = false;
         el.btnAllOn.disabled = false;
         el.btnAllOff.disabled = false;
@@ -980,10 +1021,127 @@
     renderAll();
   });
 
+  async function rotateCurrent(direction) {
+    if (!state.imageDataUrl) return;
+    setLoading(true, `Rotating image ${direction === "cw" ? "90° right" : "90° left"} & re-scanning…`);
+    try {
+      const res = await fetch("/api/rotate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          image_data_url: state.imageDataUrl,
+          filename: state.filename,
+          direction,
+          custom_keywords: el.customKeywords.value.trim(),
+          custom_regex: el.customRegex.value.trim(),
+          mask_all_numbers: el.optMaskNumbers.checked,
+          ocr_lang: el.optOcrLang.value || "auto",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Rotate failed");
+      await applyDetectionResponse(data);
+      showToast(`Rotated & detected ${data.regions.length} sensitive item(s)`);
+    } catch (err) {
+      showToast(err.message || "Could not rotate image.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function copyMaskedToClipboard() {
+    if (!state.imageObj) return;
+    renderMaskedToOffscreen();
+    try {
+      const blob = await new Promise((resolve, reject) =>
+        offscreenCanvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Could not encode image"))), "image/png")
+      );
+      if (navigator.clipboard && window.ClipboardItem) {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        showToast("Copied safe masked image! Press Ctrl+V on any website.");
+      } else {
+        throw new Error("Clipboard image API unavailable in this browser.");
+      }
+    } catch (err) {
+      showToast(err.message || "Copy failed — use Download Safe Copy instead.");
+    }
+  }
+
+  async function sendDirectUpload(force = false) {
+    const targetUrl = el.duUrl.value.trim();
+    if (!targetUrl) {
+      el.duResult.className = "audit-result warn";
+      el.duResult.innerHTML = `<div class="audit-title">Enter an Upload URL</div><div>Example: https://example.com/api/upload</div>`;
+      return;
+    }
+    el.btnDirectUploadSend.disabled = true;
+    el.btnDirectUploadForce.classList.add("hidden");
+    el.duResult.className = "audit-result";
+    el.duResult.textContent = "Verifying security & uploading masked copy…";
+    try {
+      const res = await fetch("/api/direct-upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_url: targetUrl,
+          method: el.duMethod.value,
+          field_name: el.duField.value.trim() || "file",
+          format: el.duFormat.value,
+          auth_header: el.duAuth.value.trim(),
+          force,
+          image_data_url: state.imageDataUrl,
+          filename: state.filename,
+          regions: state.regions,
+          style: state.style,
+          show_labels: state.showLabels,
+          partial_pan: state.partialPan,
+          force_qr_blackout: state.forceQrBlackout,
+          padding_px: state.paddingPx,
+        }),
+      });
+      const data = await res.json();
+      if (res.status === 409 && data.blocked_by_audit) {
+        el.duResult.className = "audit-result warn";
+        el.duResult.innerHTML = `<div class="audit-title">Paused by Security Audit</div><div>${escapeHtml(data.error)}</div>`;
+        el.btnDirectUploadForce.classList.remove("hidden");
+        return;
+      }
+      if (!res.ok || !data.ok) {
+        el.duResult.className = "audit-result warn";
+        el.duResult.innerHTML = `<div class="audit-title">Upload Error${data.status_code ? ` (HTTP ${data.status_code})` : ""}</div><div>${escapeHtml(data.error || data.response_preview || "Request rejected.")}</div>`;
+        return;
+      }
+      el.duResult.className = "audit-result pass";
+      el.duResult.innerHTML = `<div class="audit-title">Uploaded Safe Copy (HTTP ${data.status_code})</div><div>Sent ${escapeHtml(data.filename)} (${data.bytes_sent} bytes, metadata stripped).</div>`;
+      showToast(`Uploaded ${data.filename} successfully!`);
+    } catch (err) {
+      el.duResult.className = "audit-result warn";
+      el.duResult.innerHTML = `<div class="audit-title">Upload Failed</div><div>${escapeHtml(err.message || "Network error.")}</div>`;
+    } finally {
+      el.btnDirectUploadSend.disabled = false;
+    }
+  }
+
   el.btnUndo.addEventListener("click", undo);
   el.btnRedo.addEventListener("click", redo);
   el.btnVerify.addEventListener("click", runSecurityAudit);
   el.btnExport.addEventListener("click", exportSafeFile);
+  el.btnCopySafe.addEventListener("click", copyMaskedToClipboard);
+  el.btnCopySafeModal.addEventListener("click", copyMaskedToClipboard);
+  el.btnRotateCCW.addEventListener("click", () => rotateCurrent("ccw"));
+  el.btnRotateCW.addEventListener("click", () => rotateCurrent("cw"));
+  el.btnDirectUploadOpen.addEventListener("click", () => {
+    el.duFormat.value = el.exportFormat.value;
+    el.duResult.className = "audit-result hidden";
+    el.btnDirectUploadForce.classList.add("hidden");
+    el.uploadModal.classList.remove("hidden");
+  });
+  el.btnCloseModal.addEventListener("click", () => el.uploadModal.classList.add("hidden"));
+  el.uploadModal.addEventListener("click", (e) => {
+    if (e.target === el.uploadModal) el.uploadModal.classList.add("hidden");
+  });
+  el.btnDirectUploadSend.addEventListener("click", () => sendDirectUpload(false));
+  el.btnDirectUploadForce.addEventListener("click", () => sendDirectUpload(true));
 
   // Keyboard shortcuts
   window.addEventListener("keydown", (e) => {

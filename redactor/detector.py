@@ -16,11 +16,50 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from redactor.multilang import (
+    ML_DOB_LABEL_RE,
+    ML_FATHER_LABEL_RE,
+    ML_GENDER_RE,
+    ML_NAME_LABEL_RE,
+    MULTILANG_AADHAAR_CONTEXT,
+    MULTILANG_NON_NAME_WORDS,
+    MULTILANG_PAN_CONTEXT,
+    detect_bilingual_regional_name_above,
+    find_tesseract_exe,
+    has_non_latin_letters,
+    normalize_unicode_digits,
+)
+
 # Check availability without importing WinRT directly into the web server process.
 # Importing `_winrt.cp315-win_amd64.pyd` across Flask worker threads can cause a
 # native access violation (0xc0000005), so OCR runs inside `ocr_worker.py`.
 HAS_WINOCR = importlib.util.find_spec("winocr") is not None
 _WORKER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr_worker.py")
+_YUNET_MODEL_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "models",
+    "face_detection_yunet_2023mar.onnx",
+)
+HAS_YUNET = os.path.isfile(_YUNET_MODEL_PATH) and hasattr(cv2, "FaceDetectorYN")
+HAS_TESSERACT = find_tesseract_exe() is not None
+
+
+def get_installed_ocr_languages() -> List[str]:
+    """Return installed offline OCR language tags without loading WinRT into Flask."""
+    if not HAS_WINOCR:
+        return []
+    try:
+        proc = subprocess.run(
+            [sys.executable, _WORKER_PATH, "--list-langs"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+        data = json.loads(proc.stdout.decode("utf-8", errors="ignore").strip() or "{}")
+        langs = data.get("languages", [])
+        return langs if isinstance(langs, list) else []
+    except Exception:
+        return []
 
 # ---- Regex Patterns ----
 PAN_STRICT_RE = re.compile(r"\b([A-Z]{5}[0-9]{4}[A-Z])\b")
@@ -214,7 +253,7 @@ def _try_normalize_pan(token: str) -> Optional[str]:
     return None
 
 
-def _run_winocr_sync(pil_img: Image.Image, lang: str = "en") -> List[Dict[str, Any]]:
+def _run_winocr_sync(pil_img: Image.Image, lang: str = "auto") -> List[Dict[str, Any]]:
     """Run Windows offline OCR inside an isolated subprocess via stdin/stdout (zero disk writes)."""
     if not HAS_WINOCR:
         return []
@@ -225,11 +264,11 @@ def _run_winocr_sync(pil_img: Image.Image, lang: str = "en") -> List[Dict[str, A
 
     try:
         proc = subprocess.run(
-            [sys.executable, _WORKER_PATH, lang],
+            [sys.executable, _WORKER_PATH, lang or "auto"],
             input=img_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=25,
+            timeout=30,
         )
         # Note: parse stdout even if WinRT faults during interpreter teardown after flushing JSON
         out_text = proc.stdout.decode("utf-8", errors="ignore").strip()
@@ -237,7 +276,16 @@ def _run_winocr_sync(pil_img: Image.Image, lang: str = "en") -> List[Dict[str, A
             return []
         data = json.loads(out_text)
         lines = data.get("lines", [])
-        return lines if isinstance(lines, list) else []
+        if not isinstance(lines, list):
+            return []
+        # Normalize any regional/Unicode numerals so all downstream regexes work across scripts
+        for line in lines:
+            for w in line.get("words", []):
+                w["raw_text"] = w["text"]
+                w["text"] = normalize_unicode_digits(w["text"])
+            line["raw_text"] = line.get("text", "")
+            line["text"] = normalize_unicode_digits(line.get("text", ""))
+        return lines
     except Exception:
         return []
 
@@ -364,23 +412,23 @@ def _run_otsu_ocr(rgb_img: Image.Image) -> List[Dict[str, Any]]:
     return _run_winocr_sync(Image.fromarray(otsu).convert("RGB"), lang="en")
 
 
-def _run_adaptive_ocr(rgb_img: Image.Image) -> List[Dict[str, Any]]:
+def _run_adaptive_ocr(rgb_img: Image.Image, lang: str = "auto") -> List[Dict[str, Any]]:
     gray = cv2.cvtColor(np.array(rgb_img), cv2.COLOR_RGB2GRAY)
     denoised = cv2.GaussianBlur(gray, (3, 3), 0)
     adapt = cv2.adaptiveThreshold(
         denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 35, 11
     )
-    return _run_winocr_sync(Image.fromarray(adapt).convert("RGB"), lang="en")
+    return _run_winocr_sync(Image.fromarray(adapt).convert("RGB"), lang=lang)
 
 
-def _run_clahe_ocr(rgb_img: Image.Image) -> List[Dict[str, Any]]:
+def _run_clahe_ocr(rgb_img: Image.Image, lang: str = "auto") -> List[Dict[str, Any]]:
     gray = cv2.cvtColor(np.array(rgb_img), cv2.COLOR_RGB2GRAY)
     clahe = cv2.createCLAHE(clipLimit=2.6, tileGridSize=(8, 8)).apply(gray)
-    return _run_winocr_sync(Image.fromarray(clahe).convert("RGB"), lang="en")
+    return _run_winocr_sync(Image.fromarray(clahe).convert("RGB"), lang=lang)
 
 
-def extract_ocr_lines(pil_image: Image.Image, thorough: bool = True) -> Tuple[List[Dict[str, Any]], str]:
-    """Extract OCR lines with multi-pass resilience for real Aadhaar/PAN photos."""
+def extract_ocr_lines(pil_image: Image.Image, thorough: bool = True, lang: str = "auto") -> Tuple[List[Dict[str, Any]], str]:
+    """Extract OCR lines with multi-pass & multilingual resilience for real Aadhaar/PAN photos."""
     if not HAS_WINOCR:
         return [], "unavailable"
 
@@ -395,20 +443,20 @@ def extract_ocr_lines(pil_image: Image.Image, thorough: bool = True) -> Tuple[Li
         else rgb
     )
 
-    # Pass 1: Standard RGB
-    raw_lines = _offset_ocr_lines(_run_winocr_sync(ocr_img, lang="en"), scale=scale)
+    # Pass 1: Standard RGB (runs all installed OCR languages when lang='auto')
+    raw_lines = _offset_ocr_lines(_run_winocr_sync(ocr_img, lang=lang), scale=scale)
 
     if thorough:
         need_more = len(raw_lines) < 5 or not _has_aadhaar_like_digits(raw_lines)
 
         # Pass 2: Contrast-enhanced grayscale (CLAHE) when no Aadhaar-like sequence found
         if need_more:
-            alt_lines = _offset_ocr_lines(_run_clahe_ocr(ocr_img), scale=scale)
+            alt_lines = _offset_ocr_lines(_run_clahe_ocr(ocr_img, lang=lang), scale=scale)
             raw_lines = _merge_extra_ocr_words(raw_lines, alt_lines)
 
         # Pass 3: Adaptive threshold (handles uneven lighting, phone flash glare & shadows!)
         if not _has_aadhaar_like_digits(raw_lines):
-            adapt_lines = _offset_ocr_lines(_run_adaptive_ocr(ocr_img), scale=scale)
+            adapt_lines = _offset_ocr_lines(_run_adaptive_ocr(ocr_img, lang=lang), scale=scale)
             raw_lines = _merge_extra_ocr_words(raw_lines, adapt_lines)
 
         # Pass 4: Overlapping horizontal strips (catches isolated Aadhaar numbers on cards & full-page PDFs!)
@@ -425,7 +473,7 @@ def extract_ocr_lines(pil_image: Image.Image, thorough: bool = True) -> Tuple[Li
                     if s_scale > 1.05
                     else strip_crop
                 )
-                s_lines = _offset_ocr_lines(_run_winocr_sync(s_img, lang="en"), dx=0, dy=cy0, scale=s_scale)
+                s_lines = _offset_ocr_lines(_run_winocr_sync(s_img, lang=lang), dx=0, dy=cy0, scale=s_scale)
                 raw_lines = _merge_extra_ocr_words(raw_lines, s_lines)
                 if not _has_aadhaar_like_digits(raw_lines):
                     s_otsu = _offset_ocr_lines(_run_otsu_ocr(s_img), dx=0, dy=cy0, scale=s_scale)
@@ -437,7 +485,7 @@ def extract_ocr_lines(pil_image: Image.Image, thorough: bool = True) -> Tuple[Li
         if not _has_aadhaar_like_digits(raw_lines) and max(w, h) > 1300:
             ds_scale = 0.52
             ds_img = rgb.resize((int(round(w * ds_scale)), int(round(h * ds_scale))), Image.Resampling.AREA)
-            ds_lines = _offset_ocr_lines(_run_winocr_sync(ds_img, lang="en"), scale=ds_scale)
+            ds_lines = _offset_ocr_lines(_run_winocr_sync(ds_img, lang=lang), scale=ds_scale)
             raw_lines = _merge_extra_ocr_words(raw_lines, ds_lines)
 
         # Pass 6: Full-image Otsu pass if still missing Aadhaar-like digits (colored/laminated cards)
@@ -446,22 +494,30 @@ def extract_ocr_lines(pil_image: Image.Image, thorough: bool = True) -> Tuple[Li
             raw_lines = _merge_extra_ocr_words(raw_lines, otsu_lines)
 
     raw_lines.sort(key=lambda l: (l["y"], l["x"]))
-    return raw_lines, "winocr"
+    engine_label = f"winocr:{lang}" if lang and lang != "auto" else "winocr:auto"
+    return raw_lines, engine_label
 
 
 def _is_likely_person_name_words(words: List[Dict[str, Any]]) -> bool:
     if not words:
         return False
     tokens = []
+    has_regional = False
     for w in words:
-        clean = re.sub(r"[^A-Za-z']", "", w["text"]).upper()
+        raw_t = w["text"].strip()
+        if any(ch.isdigit() for ch in raw_t) or "@" in raw_t:
+            return False
+        if has_non_latin_letters(raw_t):
+            # Support Hindi/Tamil/Telugu/Kannada/Malayalam/Bengali/Gujarati/Punjabi/Odia/Urdu names
+            if any(bw in raw_t for bw in MULTILANG_NON_NAME_WORDS):
+                return False
+            tokens.append(raw_t)
+            has_regional = True
+            continue
+        clean = re.sub(r"[^A-Za-z']", "", raw_t).upper()
         if not clean:
             continue
         if clean in NON_NAME_WORDS:
-            return False
-        if any(ch.isdigit() for ch in w["text"]):
-            return False
-        if "@" in w["text"]:
             return False
         tokens.append(clean)
     if not (1 <= len(tokens) <= 5):
@@ -469,13 +525,12 @@ def _is_likely_person_name_words(words: List[Dict[str, Any]]) -> bool:
     total_alpha = sum(len(t) for t in tokens)
     if total_alpha < 3:
         return False
-    # Exclude PAN-like single tokens
-    joined = "".join(t for t in tokens)
-    if len(joined) == 10 and PAN_STRICT_RE.fullmatch(joined):
-        return False
-    # Require at least one token of length >= 3 (avoid stray initials or labels)
-    if max(len(t) for t in tokens) < 3:
-        return False
+    if not has_regional:
+        joined = "".join(t for t in tokens)
+        if len(joined) == 10 and PAN_STRICT_RE.fullmatch(joined):
+            return False
+        if max(len(t) for t in tokens) < 3:
+            return False
     return True
 
 
@@ -801,6 +856,133 @@ def _detect_portrait_rectangles(
     return selected
 
 
+def _detect_faces_yunet(bgr: np.ndarray, qr_regions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Detect real human faces accurately using OpenCV YuNet neural detector (works offline!)."""
+    if not HAS_YUNET:
+        return []
+
+    img_h, img_w = bgr.shape[:2]
+    results: List[Dict[str, Any]] = []
+
+    # Run at native scale + upscaled pass for tiny ID-card photos
+    scales = [1.0]
+    if max(img_w, img_h) < 1100:
+        scales.append(1.6)
+
+    for scale in scales:
+        inp = (
+            cv2.resize(bgr, (int(round(img_w * scale)), int(round(img_h * scale))), interpolation=cv2.INTER_CUBIC)
+            if scale > 1.05
+            else bgr
+        )
+        ih, iw = inp.shape[:2]
+        try:
+            detector = cv2.FaceDetectorYN.create(
+                _YUNET_MODEL_PATH,
+                "",
+                (iw, ih),
+                score_threshold=0.58,
+                nms_threshold=0.3,
+                top_k=20,
+            )
+            _, faces = detector.detect(inp)
+        except Exception:
+            continue
+        if faces is None or len(faces) == 0:
+            continue
+
+        for face in faces:
+            fx, fy, fw, fh = face[0] / scale, face[1] / scale, face[2] / scale, face[3] / scale
+            score = float(face[14]) if len(face) > 14 else 0.85
+            if fw < max(20, img_w * 0.025) or fh < max(24, img_h * 0.03):
+                continue
+            # Expand face to cover full head, hair, ears, neck & passport photo shoulders
+            x1 = max(0, int(round(fx - fw * 0.36)))
+            x2 = min(img_w, int(round(fx + fw * 1.36)))
+            y1 = max(0, int(round(fy - fh * 0.42)))
+            y2 = min(img_h, int(round(fy + fh * 1.55)))
+            box = {"x": x1, "y": y1, "w": max(1, x2 - x1), "h": max(1, y2 - y1)}
+            if any(_box_iou(box, q) > 0.3 for q in qr_regions):
+                continue
+            # Deduplicate across scales
+            dup = False
+            for ex in results:
+                if _box_iou(box, ex) > 0.4:
+                    if score > ex["confidence"]:
+                        ex.update({**box, "confidence": score})
+                    dup = True
+                    break
+            if not dup:
+                results.append({**box, "confidence": min(0.99, max(0.82, score)), "label": "Photo / Face (AI)"})
+
+    return results
+
+
+def _detect_borderless_portrait_blobs(
+    bgr: np.ndarray,
+    qr_regions: List[Dict[str, Any]],
+    ocr_lines: List[Dict[str, Any]],
+    existing_photos: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Fallback for borderless photos on white/light Aadhaar & KYC cards where no rectangle border exists."""
+    if existing_photos:
+        return []
+    img_h, img_w = bgr.shape[:2]
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+    # Combine HSV + YCrCb skin tone mask (works well across South Asian & diverse skin tones)
+    cr = ycrcb[:, :, 1]
+    cb = ycrcb[:, :, 2]
+    skin_ycrcb = (cr >= 133) & (cr <= 178) & (cb >= 77) & (cb <= 128)
+    skin_hsv = (hsv[:, :, 0] <= 26) & (hsv[:, :, 1] >= 40) & (hsv[:, :, 1] <= 210) & (hsv[:, :, 2] >= 60)
+    skin = (skin_ycrcb & skin_hsv).astype(np.uint8) * 255
+    skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    skin = cv2.morphologyEx(skin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+
+    contours, _ = cv2.findContours(skin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    card_area = float(img_w * img_h)
+    best_boxes: List[Tuple[float, Dict[str, Any]]] = []
+
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if not (0.004 * card_area <= area <= 0.08 * card_area):
+            continue
+        x, y, cw, ch = cv2.boundingRect(cnt)
+        ar = cw / float(max(1, ch))
+        if not (0.55 <= ar <= 1.35):
+            continue
+        # Expand skin/face cluster to full portrait (hair + shoulders)
+        px1 = max(0, int(x - cw * 0.55))
+        px2 = min(img_w, int(x + cw * 1.55))
+        py1 = max(0, int(y - ch * 0.65))
+        py2 = min(img_h, int(y + ch * 1.85))
+        cand = {"x": px1, "y": py1, "w": max(1, px2 - px1), "h": max(1, py2 - py1)}
+        cand_area = float(cand["w"] * cand["h"])
+        if cand_area > 0.25 * card_area:
+            continue
+        if any(_box_iou(cand, q) > 0.25 or _intersection_ratio(cand, q) > 0.35 for q in qr_regions):
+            continue
+        # Exclude text-heavy regions
+        text_overlap = 0.0
+        for line in ocr_lines:
+            ix1 = max(cand["x"], line["x"])
+            iy1 = max(cand["y"], line["y"])
+            ix2 = min(cand["x"] + cand["w"], line["x"] + line["w"])
+            iy2 = min(cand["y"] + cand["h"], line["y"] + line["h"])
+            text_overlap += max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        if text_overlap / cand_area > 0.14:
+            continue
+        roi_g = gray[cand["y"] : cand["y"] + cand["h"], cand["x"] : cand["x"] + cand["w"]]
+        if roi_g.size == 0 or float(np.std(roi_g)) < 22.0:
+            continue
+        best_boxes.append((area, {**cand, "confidence": 0.76, "label": "Portrait Photo"}))
+
+    best_boxes.sort(key=lambda c: c[0], reverse=True)
+    return [b for _, b in best_boxes[:2]]
+
+
 def _detect_photo_regions(
     bgr: np.ndarray,
     qr_regions: List[Dict[str, Any]],
@@ -812,21 +994,24 @@ def _detect_photo_regions(
 
     photo_boxes: List[Dict[str, Any]] = []
 
-    # 1) Haar cascade face detection (great for real photographs!)
-    cascade = _load_face_cascade()
-    if cascade is not None:
-        min_sz = max(32, int(min(img_w, img_h) * 0.06))
-        faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_sz, min_sz))
-        for (fx, fy, fw, fh) in faces:
-            expanded = _expand_face_to_portrait(int(fx), int(fy), int(fw), int(fh), img_w, img_h, edges)
-            if any(_box_iou(expanded, q) > 0.3 for q in qr_regions):
-                continue
-            photo_boxes.append({**expanded, "confidence": 0.93, "label": "Photo / Face"})
+    # 1) Neural YuNet face detection (primary — works on real photos with or without borders!)
+    photo_boxes.extend(_detect_faces_yunet(bgr, qr_regions))
 
-    # 2) Bordered portrait frame detector (catches stylized/angled/passport boxes even if face isn't frontal)
+    # 2) Haar cascade fallback (if available on system)
+    if not photo_boxes:
+        cascade = _load_face_cascade()
+        if cascade is not None:
+            min_sz = max(32, int(min(img_w, img_h) * 0.06))
+            faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_sz, min_sz))
+            for (fx, fy, fw, fh) in faces:
+                expanded = _expand_face_to_portrait(int(fx), int(fy), int(fw), int(fh), img_w, img_h, edges)
+                if any(_box_iou(expanded, q) > 0.3 for q in qr_regions):
+                    continue
+                photo_boxes.append({**expanded, "confidence": 0.90, "label": "Photo / Face"})
+
+    # 3) Bordered portrait frame detector (catches stylized/drawn avatars & snaps YuNet face box to exact frame!)
     rect_candidates = _detect_portrait_rectangles(bgr, qr_regions, ocr_lines)
     for box in rect_candidates:
-        # If a detected face sits inside this bordered portrait rectangle, snap to the exact frame!
         snapped = False
         for existing in photo_boxes:
             if _intersection_ratio(existing, box) > 0.35 or _box_iou(existing, box) > 0.25:
@@ -834,14 +1019,25 @@ def _detect_photo_regions(
                 existing["y"] = box["y"]
                 existing["w"] = box["w"]
                 existing["h"] = box["h"]
-                existing["confidence"] = max(existing["confidence"], 0.96)
+                existing["confidence"] = max(existing["confidence"], 0.97)
                 snapped = True
                 break
         if not snapped:
-            photo_boxes.append({**box, "confidence": 0.84, "label": "Portrait Photo"})
+            photo_boxes.append({**box, "confidence": 0.85, "label": "Portrait Photo"})
+
+    # 4) Borderless skin/portrait fallback (catches low-res/blurry photos with no frame border!)
+    photo_boxes.extend(_detect_borderless_portrait_blobs(bgr, qr_regions, ocr_lines, photo_boxes))
+
+    # Clean deduplication
+    photo_boxes.sort(key=lambda p: p["confidence"], reverse=True)
+    dedup_photos: List[Dict[str, Any]] = []
+    for pb in photo_boxes:
+        if any(_box_iou(pb, ex) > 0.35 for ex in dedup_photos):
+            continue
+        dedup_photos.append(pb)
 
     regions: List[Dict[str, Any]] = []
-    for idx, pb in enumerate(photo_boxes):
+    for idx, pb in enumerate(dedup_photos):
         regions.append(
             {
                 "id": _make_id("photo"),
@@ -1326,13 +1522,14 @@ def detect_sensitive_regions(
     custom_keywords: Optional[List[str]] = None,
     custom_regex: str = "",
     mask_all_numbers: bool = True,
+    ocr_lang: str = "auto",
 ) -> Dict[str, Any]:
-    """Run full local detection pipeline and return structured regions + diagnostics."""
+    """Run full local multilingual detection pipeline and return structured regions + diagnostics."""
     rgb = pil_image.convert("RGB")
     bgr = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
     img_h, img_w = bgr.shape[:2]
 
-    ocr_lines, ocr_engine = extract_ocr_lines(rgb)
+    ocr_lines, ocr_engine = extract_ocr_lines(rgb, thorough=True, lang=ocr_lang)
     qr_regions, qr_payloads = _detect_qr_regions(bgr)
     photo_regions = _detect_photo_regions(bgr, qr_regions, ocr_lines)
 
@@ -1342,12 +1539,19 @@ def detect_sensitive_regions(
 
     used_name_line_idxs: set[int] = set()
 
-    # 1) Label-aware Name / Father's Name / Husband's Name / S/O / D/O / W/O / C/O detection
+    # 1) Label-aware Name / Father's / Husband's / S/O / D/O / W/O / C/O detection (English + regional scripts)
     father_label_re = re.compile(
-        r"(?:father['’`]?s?\s*name|father\s*name|husband['’`]?s?\s*name|guardian\s*name|s\s*/\s*o|d\s*/\s*o|w\s*/\s*o|c\s*/\s*o|care\s*of)\s*[:\-]?",
+        r"(?:father['’`]?s?\s*name|father\s*name|husband['’`]?s?\s*name|guardian\s*name|s\s*/\s*o|d\s*/\s*o|w\s*/\s*o|c\s*/\s*o|care\s*of|"
+        + ML_FATHER_LABEL_RE.pattern
+        + r")\s*[:\-–—]?",
         re.I,
     )
-    name_label_re = re.compile(r"(?:full\s*name|holder['’`]?s?\s*name|applicant\s*name|\bname)\s*[:\-]?", re.I)
+    name_label_re = re.compile(
+        r"(?:full\s*name|holder['’`]?s?\s*name|applicant\s*name|\bname|"
+        + ML_NAME_LABEL_RE.pattern
+        + r")\s*[:\-–—]?",
+        re.I,
+    )
 
     for idx, line in enumerate(ocr_lines):
         # Skip lines overlapping QR codes
@@ -1433,14 +1637,15 @@ def detect_sensitive_regions(
                     used_name_line_idxs.add(b_idx)
 
     # 2) Text pattern detection (PAN, DOB, Aadhaar, VID, Email, Phone)
-    all_ocr_upper = " ".join(l["text"].upper() for l in ocr_lines)
+    all_ocr_raw = " ".join(l["text"] for l in ocr_lines)
+    all_ocr_upper = all_ocr_raw.upper()
     has_pan_card_context = any(
         k in all_ocr_upper for k in ("INCOME TAX", "PERMANENT ACCOUNT", "GOVT. OF INDIA", "PAN")
-    )
+    ) or any(k in all_ocr_raw for k in MULTILANG_PAN_CONTEXT)
     has_aadhaar_context = any(
         k in all_ocr_upper
         for k in ("AADHAAR", "AADHAR", "UIDAI", "UNIQUE IDENTIFICATION", "MERA AADHAAR", "VIRTUAL ID", "VID", "GOVERNMENT OF INDIA")
-    )
+    ) or any(k in all_ocr_raw for k in MULTILANG_AADHAAR_CONTEXT)
 
     for idx, line in enumerate(ocr_lines):
         if any(_intersection_ratio(line, q) > 0.5 for q in qr_regions):
@@ -1549,10 +1754,17 @@ def detect_sensitive_regions(
     if not any(r["category"] == "aadhaar" for r in regions):
         regions.extend(_detect_aadhaar_visual_bands(bgr, ocr_lines, regions))
 
-    # 3) No-label Name fallback (real Aadhaar cards & classic PAN cards)
-    # 3a) Anchor directly ABOVE "DOB" / "Year of Birth" / "Male" / "Female"
+    # 3) No-label Name fallback (real Aadhaar cards & classic PAN cards — multilingual anchors!)
+    # 3a) Anchor directly ABOVE "DOB" / "Year of Birth" / "Male" / "Female" / regional equivalents
     if not any(r["category"] == "name" for r in regions):
-        anchor_re = re.compile(r"\b(?:dob|date\s*of\s*birth|year\s*of\s*birth|yob|male|female|transgender)\b", re.I)
+        anchor_re = re.compile(
+            r"(?:\b(?:dob|date\s*of\s*birth|year\s*of\s*birth|yob|male|female|transgender)\b|"
+            + ML_DOB_LABEL_RE.pattern
+            + r"|"
+            + ML_GENDER_RE.pattern
+            + r")",
+            re.I,
+        )
         anchor_lines = [
             l
             for l in ocr_lines
@@ -1641,6 +1853,13 @@ def detect_sensitive_regions(
                 }
             )
 
+    # 3c) Bilingual regional-name companion (catches Hindi/Tamil/Telugu/etc. name line directly above English Name!)
+    english_name_boxes = [r for r in regions if r["category"] == "name" and not has_non_latin_letters(str(r.get("text", "")))]
+    if english_name_boxes:
+        regional_companions = detect_bilingual_regional_name_above(bgr, english_name_boxes, regions, ocr_lines)
+        for rc in regional_companions:
+            regions.append({"id": _make_id("name"), **rc})
+
     # 4) Signature detection
     sig = _detect_signature_region(bgr, ocr_lines, regions)
     if sig:
@@ -1664,13 +1883,17 @@ def detect_sensitive_regions(
         except re.error:
             pass
 
-    # Deduplicate overlapping regions of the same category (prefer higher confidence, then larger box)
+    # Clean deduplication: prefer higher confidence & larger enclosing boxes; drop redundant sub-boxes
     deduped: List[Dict[str, Any]] = []
     regions.sort(key=lambda r: (r.get("confidence", 0), r["w"] * r["h"]), reverse=True)
     for r in regions:
         dup = False
         for e in deduped:
-            if r["category"] == e["category"] and _box_iou(r, e) > 0.45:
+            if r["category"] == e["category"] and (_box_iou(r, e) > 0.42 or _intersection_ratio(r, e) > 0.72):
+                dup = True
+                break
+            # Drop redundant generic `number` sub-boxes already fully covered by a specific ID box
+            if r["category"] == "number" and e["category"] in ("aadhaar", "pan", "dob", "phone", "email") and _intersection_ratio(r, e) > 0.55:
                 dup = True
                 break
             if r["category"] in ("phone", "aadhaar") and e["category"] in ("pan", "dob") and _box_iou(r, e) > 0.5:

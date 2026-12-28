@@ -14,11 +14,21 @@ import webbrowser
 from threading import Timer
 from typing import Any, Dict, List
 
+from urllib.parse import urlparse
+
 import cv2
+import requests as http_requests
 from flask import Flask, Response, jsonify, request, send_from_directory
 from PIL import Image, ImageOps
 
-from redactor.detector import HAS_WINOCR, detect_sensitive_regions, verify_redacted_image
+from redactor.detector import (
+    HAS_TESSERACT,
+    HAS_WINOCR,
+    HAS_YUNET,
+    detect_sensitive_regions,
+    get_installed_ocr_languages,
+    verify_redacted_image,
+)
 from redactor.masker import apply_redactions, encode_clean_image, extract_metadata_summary
 from redactor.pdf_utils import get_pdf_page_count, images_to_pdf_bytes, is_pdf_bytes, render_pdf_page
 from redactor.sample_gen import generate_sample_image
@@ -82,12 +92,18 @@ def favicon():
 
 @app.route("/api/health")
 def health():
+    langs = get_installed_ocr_languages()
     return jsonify(
         {
             "status": "ok",
             "local_only": True,
             "ocr_available": HAS_WINOCR,
             "ocr_engine": "Windows Offline OCR (WinRT)" if HAS_WINOCR else "unavailable",
+            "ocr_languages": langs,
+            "tesseract_available": HAS_TESSERACT,
+            "yunet_face_detector": HAS_YUNET,
+            "multilang_digits": True,
+            "bilingual_companion": True,
             "opencv_version": cv2.__version__,
             "pdf_support": True,
         }
@@ -139,6 +155,7 @@ def detect():
     custom_keywords = _parse_keywords(request.form.get("custom_keywords", ""))
     custom_regex = request.form.get("custom_regex", "").strip()
     mask_all_numbers = request.form.get("mask_all_numbers", "true").lower() not in ("false", "0", "no")
+    ocr_lang = request.form.get("ocr_lang", "auto").strip() or "auto"
 
     try:
         meta = {"has_exif": False, "exif_tags": 0, "info_keys": [], "format": "PDF", "mode": "RGB"}
@@ -154,6 +171,7 @@ def detect():
         custom_keywords=custom_keywords,
         custom_regex=custom_regex,
         mask_all_numbers=mask_all_numbers,
+        ocr_lang=ocr_lang,
     )
 
     return jsonify(
@@ -195,6 +213,133 @@ def verify():
     audit = verify_redacted_image(redacted, regions)
     audit["redacted_data_url"] = _pil_to_data_url(redacted, "PNG")
     return jsonify(audit)
+
+
+@app.route("/api/rotate", methods=["POST"])
+def rotate_image():
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    image_b64 = payload.get("image_data_url", "")
+    direction = str(payload.get("direction", "cw")).lower()
+    if not image_b64:
+        return jsonify({"error": "Missing image data."}), 400
+    try:
+        img = _data_url_to_pil(image_b64)
+        angle = -90 if direction == "cw" else 90
+        rotated = img.rotate(angle, expand=True)
+    except Exception as exc:
+        return jsonify({"error": f"Could not rotate image: {exc}"}), 400
+
+    detection = detect_sensitive_regions(
+        rotated,
+        custom_keywords=_parse_keywords(str(payload.get("custom_keywords", ""))),
+        custom_regex=str(payload.get("custom_regex", "")).strip(),
+        mask_all_numbers=bool(payload.get("mask_all_numbers", True)),
+        ocr_lang=str(payload.get("ocr_lang", "auto")).strip() or "auto",
+    )
+    return jsonify(
+        {
+            "filename": payload.get("filename", "document.png"),
+            "image_data_url": _pil_to_data_url(rotated, "PNG"),
+            **detection,
+        }
+    )
+
+
+@app.route("/api/direct-upload", methods=["POST"])
+def direct_upload():
+    """Upload ONLY the masked, metadata-free copy directly to a user-specified website URL."""
+    payload: Dict[str, Any] = request.get_json(silent=True) or {}
+    target_url = str(payload.get("target_url", "")).strip()
+    method = str(payload.get("method", "POST")).upper()
+    field_name = str(payload.get("field_name", "file")).strip() or "file"
+    auth_header = str(payload.get("auth_header", "")).strip()
+    export_fmt = str(payload.get("format", "png")).lower()
+    force_upload = bool(payload.get("force", False))
+    image_b64 = payload.get("image_data_url", "")
+    regions = payload.get("regions", [])
+    base_name = os.path.splitext(os.path.basename(str(payload.get("filename", "document"))))[0]
+    safe_base = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in base_name) or "document"
+
+    parsed = urlparse(target_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return jsonify({"error": "Please enter a valid http:// or https:// upload URL."}), 400
+    if method not in ("POST", "PUT"):
+        return jsonify({"error": "Method must be POST or PUT."}), 400
+    if not image_b64:
+        return jsonify({"error": "Missing image data."}), 400
+
+    try:
+        img = _data_url_to_pil(image_b64)
+    except Exception as exc:
+        return jsonify({"error": f"Invalid image data: {exc}"}), 400
+
+    redacted = apply_redactions(
+        img,
+        regions=regions,
+        style=str(payload.get("style", "blackout")),
+        show_labels=bool(payload.get("show_labels", True)),
+        partial_pan=bool(payload.get("partial_pan", False)),
+        force_qr_blackout=bool(payload.get("force_qr_blackout", True)),
+        padding_px=int(payload.get("padding_px", 4)),
+    )
+
+    audit = verify_redacted_image(redacted, regions)
+    if not audit["passed"] and not force_upload:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "blocked_by_audit": True,
+                    "audit": audit,
+                    "error": "Upload paused: security check detected data that may still be readable.",
+                }
+            ),
+            409,
+        )
+
+    if export_fmt == "pdf":
+        data = images_to_pdf_bytes([redacted], jpeg_quality=93)
+        mime = "application/pdf"
+        out_name = f"{safe_base}_masked.pdf"
+    elif export_fmt in ("jpg", "jpeg"):
+        data, mime = encode_clean_image(redacted, fmt="JPEG", quality=92)
+        out_name = f"{safe_base}_masked.jpg"
+    elif export_fmt == "webp":
+        data, mime = encode_clean_image(redacted, fmt="WEBP", quality=92)
+        out_name = f"{safe_base}_masked.webp"
+    else:
+        data, mime = encode_clean_image(redacted, fmt="PNG")
+        out_name = f"{safe_base}_masked.png"
+
+    headers: Dict[str, str] = {}
+    if auth_header:
+        if ":" in auth_header:
+            k, v = auth_header.split(":", 1)
+            headers[k.strip()] = v.strip()
+        else:
+            headers["Authorization"] = auth_header
+
+    try:
+        resp = http_requests.request(
+            method,
+            target_url,
+            files={field_name: (out_name, data, mime)},
+            headers=headers,
+            timeout=30,
+        )
+        preview = (resp.text or "")[:400]
+        return jsonify(
+            {
+                "ok": 200 <= resp.status_code < 300,
+                "status_code": resp.status_code,
+                "filename": out_name,
+                "bytes_sent": len(data),
+                "response_preview": preview,
+                "audit": audit,
+            }
+        )
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Upload failed: {exc}", "audit": audit}), 502
 
 
 @app.route("/api/export", methods=["POST"])
