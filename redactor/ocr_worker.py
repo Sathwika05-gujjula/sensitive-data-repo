@@ -17,6 +17,8 @@ from PIL import Image
 
 
 def _get_available_winrt_langs() -> List[str]:
+    if sys.platform != "win32":
+        return []
     try:
         import winrt.windows.media.ocr as wmo  # type: ignore
 
@@ -26,6 +28,8 @@ def _get_available_winrt_langs() -> List[str]:
 
 
 def _recognize_winrt_single(pil_img: Image.Image, lang: str) -> List[Dict[str, Any]]:
+    if sys.platform != "win32":
+        return []
     import winocr  # type: ignore
 
     async def _invoke():
@@ -47,6 +51,10 @@ def _recognize_winrt_single(pil_img: Image.Image, lang: str) -> List[Dict[str, A
             text = str(word.text).strip()
             if not text:
                 continue
+            try:
+                confidence = float(word.confidence)
+            except (AttributeError, TypeError, ValueError):
+                confidence = 0.0
             words.append(
                 {
                     "text": text,
@@ -54,6 +62,8 @@ def _recognize_winrt_single(pil_img: Image.Image, lang: str) -> List[Dict[str, A
                     "y": int(round(br.y)),
                     "w": int(round(br.width)),
                     "h": int(round(br.height)),
+                    "confidence": confidence,
+                    "lang": lang,
                 }
             )
         if not words:
@@ -72,6 +82,7 @@ def _recognize_winrt_single(pil_img: Image.Image, lang: str) -> List[Dict[str, A
                 "h": y2 - y1,
                 "cy": y1 + (y2 - y1) / 2.0,
                 "lang": lang,
+                "confidence": sum(w["confidence"] for w in words) / len(words),
             }
         )
     lines.sort(key=lambda l: (l["y"], l["x"]))
@@ -152,8 +163,8 @@ def main() -> None:
         img = Image.open(io.BytesIO(raw)).convert("RGB")
         lines, avail = _recognize(img, lang=lang)
         payload = {"lines": lines, "available_langs": avail, "error": None}
-    except Exception as exc:
-        payload = {"lines": [], "available_langs": [], "error": str(exc)}
+    except Exception:
+        payload = {"lines": [], "available_langs": [], "error": "ocr_failed"}
 
     sys.stdout.write(json.dumps(payload, ensure_ascii=False))
     sys.stdout.flush()

@@ -193,10 +193,11 @@
       const data = await res.json();
       if (data.ocr_available) {
         const langs = data.ocr_languages || [];
-        el.ocrEngineBadge.textContent = langs.length > 1 ? `WinRT (${langs.length} langs)` : "WinRT Offline";
+        const engine = data.ocr_engine || "OCR";
+        el.ocrEngineBadge.textContent = langs.length > 1 ? `${engine} (${langs.length} langs)` : engine;
         el.ocrEngineBadge.className = "badge badge-ok";
         // Populate installed languages cleanly
-        el.optOcrLang.innerHTML = `<option value="auto">Auto (All Installed + Regional)</option>`;
+        el.optOcrLang.innerHTML = `<option value="auto">Auto (Available Languages)</option>`;
         for (const tag of langs) {
           const opt = document.createElement("option");
           opt.value = tag;

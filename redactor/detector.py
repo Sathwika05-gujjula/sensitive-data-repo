@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import csv
 import importlib.util
 import io
 import json
+import logging
 import os
 import re
 import subprocess
 import sys
 import uuid
+from contextvars import ContextVar
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
@@ -30,10 +34,10 @@ from redactor.multilang import (
     normalize_unicode_digits,
 )
 
-# Check availability without importing WinRT directly into the web server process.
-# Importing `_winrt.cp315-win_amd64.pyd` across Flask worker threads can cause a
-# native access violation (0xc0000005), so OCR runs inside `ocr_worker.py`.
-HAS_WINOCR = importlib.util.find_spec("winocr") is not None
+# WinOCR is only discoverable and invoked on Windows. The import itself stays in
+# the isolated worker to prevent WinRT native faults from crashing Flask workers.
+HAS_WINOCR = sys.platform == "win32" and importlib.util.find_spec("winocr") is not None
+HAS_RAPIDOCR = importlib.util.find_spec("rapidocr_onnxruntime") is not None
 _WORKER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ocr_worker.py")
 _YUNET_MODEL_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -42,24 +46,50 @@ _YUNET_MODEL_PATH = os.path.join(
 )
 HAS_YUNET = os.path.isfile(_YUNET_MODEL_PATH) and hasattr(cv2, "FaceDetectorYN")
 HAS_TESSERACT = find_tesseract_exe() is not None
+HAS_OCR = HAS_WINOCR or HAS_RAPIDOCR or HAS_TESSERACT
+_LOGGER = logging.getLogger(__name__)
+_OCR_ENGINE_USED: ContextVar[str] = ContextVar("shieldmask_ocr_engine", default="unavailable")
 
 
 def get_installed_ocr_languages() -> List[str]:
-    """Return installed offline OCR language tags without loading WinRT into Flask."""
-    if not HAS_WINOCR:
-        return []
-    try:
-        proc = subprocess.run(
-            [sys.executable, _WORKER_PATH, "--list-langs"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=10,
-        )
-        data = json.loads(proc.stdout.decode("utf-8", errors="ignore").strip() or "{}")
-        langs = data.get("languages", [])
-        return langs if isinstance(langs, list) else []
-    except Exception:
-        return []
+    """Return available OCR languages without loading a platform engine in Flask."""
+    if HAS_WINOCR:
+        try:
+            proc = subprocess.run(
+                [sys.executable, _WORKER_PATH, "--list-langs"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+                check=False,
+            )
+            data = json.loads(proc.stdout.decode("utf-8", errors="ignore").strip() or "{}")
+            langs = data.get("languages", [])
+            return langs if isinstance(langs, list) else []
+        except (OSError, subprocess.SubprocessError, ValueError):
+            _LOGGER.warning("Could not query installed WinOCR languages.")
+            return []
+    if HAS_RAPIDOCR:
+        return ["en"]
+    if HAS_TESSERACT:
+        executable = find_tesseract_exe()
+        if not executable:
+            return []
+        try:
+            proc = subprocess.run(
+                [executable, "--list-langs"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=10,
+                check=False,
+            )
+            return [
+                line.strip()
+                for line in proc.stdout.decode("utf-8", errors="replace").splitlines()[1:]
+                if line.strip()
+            ]
+        except (OSError, subprocess.SubprocessError):
+            _LOGGER.warning("Could not query installed Tesseract languages.")
+    return []
 
 # ---- Regex Patterns ----
 PAN_STRICT_RE = re.compile(r"\b([A-Z]{5}[0-9]{4}[A-Z])\b")
@@ -286,8 +316,163 @@ def _run_winocr_sync(pil_img: Image.Image, lang: str = "auto") -> List[Dict[str,
             line["raw_text"] = line.get("text", "")
             line["text"] = normalize_unicode_digits(line.get("text", ""))
         return lines
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        _LOGGER.warning("WinOCR worker failed; attempting an available OCR fallback.")
         return []
+
+
+@lru_cache(maxsize=1)
+def _get_rapidocr_engine() -> Any:
+    from rapidocr_onnxruntime import RapidOCR
+
+    return RapidOCR()
+
+
+def _rapidocr_lines(pil_img: Image.Image, lang: str) -> List[Dict[str, Any]]:
+    """Run RapidOCR and normalize line boxes to the detector's word-oriented schema."""
+    if not HAS_RAPIDOCR:
+        return []
+    try:
+        engine = _get_rapidocr_engine()
+        image = cv2.cvtColor(np.array(pil_img.convert("RGB")), cv2.COLOR_RGB2BGR)
+        output = engine(image)
+        if isinstance(output, tuple):
+            output = output[0]
+        lines: List[Dict[str, Any]] = []
+        for item in output or []:
+            if not item or len(item) < 3:
+                continue
+            points, text, score = item[0], str(item[1]).strip(), float(item[2])
+            if not text:
+                continue
+            coords = np.asarray(points, dtype=np.float32).reshape(-1, 2)
+            x1, y1 = np.floor(coords.min(axis=0)).astype(int)
+            x2, y2 = np.ceil(coords.max(axis=0)).astype(int)
+            width, height = max(1, int(x2 - x1)), max(1, int(y2 - y1))
+            tokens = text.split()
+            char_lengths = [max(1, len(token)) for token in tokens]
+            char_total = max(1, sum(char_lengths))
+            words: List[Dict[str, Any]] = []
+            offset = 0
+            for token, char_count in zip(tokens, char_lengths):
+                token_width = max(1, int(round(width * char_count / char_total)))
+                words.append(
+                    {
+                        "text": token,
+                        "x": int(x1 + offset),
+                        "y": int(y1),
+                        "w": token_width,
+                        "h": height,
+                        "confidence": score,
+                        "lang": lang if lang and lang.lower() != "auto" else "en",
+                    }
+                )
+                offset += token_width
+            if words:
+                lines.append(
+                    {
+                        "text": text,
+                        "words": words,
+                        "x": int(x1),
+                        "y": int(y1),
+                        "w": width,
+                        "h": height,
+                        "cy": y1 + height / 2.0,
+                        "confidence": score,
+                        "lang": lang if lang and lang.lower() != "auto" else "en",
+                    }
+                )
+        return lines
+    except Exception as exc:
+        _LOGGER.warning("RapidOCR inference failed (%s); attempting an available OCR fallback.", type(exc).__name__)
+        return []
+
+
+def _normalize_ocr_lines(lines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    for line in lines:
+        line["raw_text"] = line.get("raw_text", line.get("text", ""))
+        line["text"] = normalize_unicode_digits(str(line.get("text", "")))
+        for word in line.get("words", []):
+            word["raw_text"] = word.get("raw_text", word.get("text", ""))
+            word["text"] = normalize_unicode_digits(str(word.get("text", "")))
+    return lines
+
+
+def _tesseract_lines(pil_img: Image.Image, lang: str) -> List[Dict[str, Any]]:
+    """Run an optional system Tesseract binary using in-memory PNG and TSV output."""
+    executable = find_tesseract_exe()
+    if not executable:
+        return []
+    try:
+        image_buffer = io.BytesIO()
+        pil_img.convert("RGB").save(image_buffer, format="PNG")
+        command = [executable, "stdin", "stdout"]
+        tesseract_lang = {"en": "eng"}.get(lang.lower(), lang) if lang else ""
+        if tesseract_lang and tesseract_lang.lower() != "auto" and re.fullmatch(r"[A-Za-z0-9_+-]+", tesseract_lang):
+            command.extend(["-l", tesseract_lang])
+        command.extend(["--psm", "6", "tsv"])
+        proc = subprocess.run(
+            command,
+            input=image_buffer.getvalue(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=20,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        rows = csv.DictReader(io.StringIO(proc.stdout.decode("utf-8", errors="replace")), delimiter="\t")
+        grouped: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+        for row in rows:
+            if row.get("level") != "5" or not row.get("text", "").strip():
+                continue
+            word = {
+                "text": row["text"].strip(),
+                "x": int(row["left"]),
+                "y": int(row["top"]),
+                "w": max(1, int(row["width"])),
+                "h": max(1, int(row["height"])),
+                "confidence": max(0.0, float(row["conf"]) / 100.0),
+                "lang": lang if lang and lang.lower() != "auto" else "eng",
+            }
+            key = tuple(row.get(name, "") for name in ("page_num", "block_num", "par_num", "line_num"))
+            grouped.setdefault(key, []).append(word)
+        lines: List[Dict[str, Any]] = []
+        for words in grouped.values():
+            words.sort(key=lambda word: word["x"])
+            box = _union_box(words)
+            lines.append(
+                {
+                    "text": " ".join(word["text"] for word in words),
+                    "words": words,
+                    **box,
+                    "cy": box["y"] + box["h"] / 2.0,
+                    "confidence": sum(word["confidence"] for word in words) / len(words),
+                    "lang": words[0]["lang"],
+                }
+            )
+        return sorted(lines, key=lambda line: (line["y"], line["x"]))
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        _LOGGER.warning("Tesseract OCR fallback failed.")
+        return []
+
+
+def _run_ocr_sync(pil_img: Image.Image, lang: str = "auto") -> List[Dict[str, Any]]:
+    """Select the native platform engine, then fall back to another available backend."""
+    if HAS_WINOCR:
+        _OCR_ENGINE_USED.set("winocr")
+        lines = _run_winocr_sync(pil_img, lang=lang)
+        if lines:
+            return _normalize_ocr_lines(lines)
+    if HAS_RAPIDOCR:
+        _OCR_ENGINE_USED.set("rapidocr-onnxruntime")
+        lines = _rapidocr_lines(pil_img, lang=lang)
+        if lines:
+            return _normalize_ocr_lines(lines)
+    if HAS_TESSERACT:
+        _OCR_ENGINE_USED.set("tesseract")
+        return _normalize_ocr_lines(_tesseract_lines(pil_img, lang=lang))
+    return []
 
 
 def _merge_words_into_rows(lines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -328,6 +513,8 @@ def _merge_words_into_rows(lines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "words": row,
                 **box,
                 "cy": box["y"] + box["h"] / 2.0,
+                "confidence": sum(float(w.get("confidence", 0.0)) for w in row) / len(row),
+                "lang": row[0].get("lang", "unknown"),
             }
         )
     merged.sort(key=lambda r: (r["y"], r["x"]))
@@ -354,6 +541,8 @@ def _merge_extra_ocr_words(base_lines: List[Dict[str, Any]], extra_lines: List[D
                     "words": new_words,
                     **box,
                     "cy": box["y"] + box["h"] / 2.0,
+                    "confidence": sum(float(w.get("confidence", 0.0)) for w in new_words) / len(new_words),
+                    "lang": new_words[0].get("lang", "unknown"),
                 }
             )
     combined = list(base_lines) + added_lines
@@ -368,6 +557,7 @@ def _offset_ocr_lines(lines: List[Dict[str, Any]], dx: int = 0, dy: int = 0, sca
         for word in line.get("words", []):
             words.append(
                 {
+                    **word,
                     "text": word["text"],
                     "x": int(round(word["x"] / scale)) + dx,
                     "y": int(round(word["y"] / scale)) + dy,
@@ -380,6 +570,7 @@ def _offset_ocr_lines(lines: List[Dict[str, Any]], dx: int = 0, dy: int = 0, sca
         box = _union_box(words)
         out.append(
             {
+                **line,
                 "text": " ".join(w["text"] for w in words),
                 "words": words,
                 **box,
@@ -409,7 +600,7 @@ def _run_otsu_ocr(rgb_img: Image.Image) -> List[Dict[str, Any]]:
     # Ensure dark text on light background (invert if background is dark)
     if float(np.mean(otsu)) < 110:
         otsu = 255 - otsu
-    return _run_winocr_sync(Image.fromarray(otsu).convert("RGB"), lang="en")
+    return _run_ocr_sync(Image.fromarray(otsu).convert("RGB"), lang="en")
 
 
 def _run_adaptive_ocr(rgb_img: Image.Image, lang: str = "auto") -> List[Dict[str, Any]]:
@@ -418,18 +609,19 @@ def _run_adaptive_ocr(rgb_img: Image.Image, lang: str = "auto") -> List[Dict[str
     adapt = cv2.adaptiveThreshold(
         denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 35, 11
     )
-    return _run_winocr_sync(Image.fromarray(adapt).convert("RGB"), lang=lang)
+    return _run_ocr_sync(Image.fromarray(adapt).convert("RGB"), lang=lang)
 
 
 def _run_clahe_ocr(rgb_img: Image.Image, lang: str = "auto") -> List[Dict[str, Any]]:
     gray = cv2.cvtColor(np.array(rgb_img), cv2.COLOR_RGB2GRAY)
     clahe = cv2.createCLAHE(clipLimit=2.6, tileGridSize=(8, 8)).apply(gray)
-    return _run_winocr_sync(Image.fromarray(clahe).convert("RGB"), lang=lang)
+    return _run_ocr_sync(Image.fromarray(clahe).convert("RGB"), lang=lang)
 
 
 def extract_ocr_lines(pil_image: Image.Image, thorough: bool = True, lang: str = "auto") -> Tuple[List[Dict[str, Any]], str]:
     """Extract OCR lines with multi-pass & multilingual resilience for real Aadhaar/PAN photos."""
-    if not HAS_WINOCR:
+    _OCR_ENGINE_USED.set("unavailable")
+    if not HAS_OCR:
         return [], "unavailable"
 
     rgb = pil_image.convert("RGB")
@@ -444,7 +636,7 @@ def extract_ocr_lines(pil_image: Image.Image, thorough: bool = True, lang: str =
     )
 
     # Pass 1: Standard RGB (runs all installed OCR languages when lang='auto')
-    raw_lines = _offset_ocr_lines(_run_winocr_sync(ocr_img, lang=lang), scale=scale)
+    raw_lines = _offset_ocr_lines(_run_ocr_sync(ocr_img, lang=lang), scale=scale)
 
     if thorough:
         need_more = len(raw_lines) < 5 or not _has_aadhaar_like_digits(raw_lines)
@@ -473,7 +665,7 @@ def extract_ocr_lines(pil_image: Image.Image, thorough: bool = True, lang: str =
                     if s_scale > 1.05
                     else strip_crop
                 )
-                s_lines = _offset_ocr_lines(_run_winocr_sync(s_img, lang=lang), dx=0, dy=cy0, scale=s_scale)
+                s_lines = _offset_ocr_lines(_run_ocr_sync(s_img, lang=lang), dx=0, dy=cy0, scale=s_scale)
                 raw_lines = _merge_extra_ocr_words(raw_lines, s_lines)
                 if not _has_aadhaar_like_digits(raw_lines):
                     s_otsu = _offset_ocr_lines(_run_otsu_ocr(s_img), dx=0, dy=cy0, scale=s_scale)
@@ -485,7 +677,7 @@ def extract_ocr_lines(pil_image: Image.Image, thorough: bool = True, lang: str =
         if not _has_aadhaar_like_digits(raw_lines) and max(w, h) > 1300:
             ds_scale = 0.52
             ds_img = rgb.resize((int(round(w * ds_scale)), int(round(h * ds_scale))), Image.Resampling.AREA)
-            ds_lines = _offset_ocr_lines(_run_winocr_sync(ds_img, lang=lang), scale=ds_scale)
+            ds_lines = _offset_ocr_lines(_run_ocr_sync(ds_img, lang=lang), scale=ds_scale)
             raw_lines = _merge_extra_ocr_words(raw_lines, ds_lines)
 
         # Pass 6: Full-image Otsu pass if still missing Aadhaar-like digits (colored/laminated cards)
@@ -494,7 +686,8 @@ def extract_ocr_lines(pil_image: Image.Image, thorough: bool = True, lang: str =
             raw_lines = _merge_extra_ocr_words(raw_lines, otsu_lines)
 
     raw_lines.sort(key=lambda l: (l["y"], l["x"]))
-    engine_label = f"winocr:{lang}" if lang and lang != "auto" else "winocr:auto"
+    backend = _OCR_ENGINE_USED.get()
+    engine_label = f"{backend}:{lang}" if lang and lang != "auto" else f"{backend}:auto"
     return raw_lines, engine_label
 
 

@@ -1,8 +1,7 @@
-"""ShieldMask local web server.
+"""ShieldMask Flask application.
 
-Privacy guarantee: All OCR, QR detection, face/portrait detection, and masking
-happen strictly in memory on this machine. No uploaded files are saved to disk
-or sent to any external service.
+Uploads are decoded and processed in memory without persistent file storage.
+When deployed, request data is sent to the configured hosting provider.
 """
 
 from __future__ import annotations
@@ -20,8 +19,12 @@ import cv2
 import requests as http_requests
 from flask import Flask, Response, jsonify, request, send_from_directory
 from PIL import Image, ImageOps
+from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.utils import secure_filename
 
 from redactor.detector import (
+    HAS_OCR,
+    HAS_RAPIDOCR,
     HAS_TESSERACT,
     HAS_WINOCR,
     HAS_YUNET,
@@ -37,7 +40,33 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="/static")
-app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024  # 25 MB upload limit
+IS_VERCEL = os.environ.get("VERCEL") == "1"
+MAX_UPLOAD_BYTES = int(os.environ.get("SHIELDMASK_MAX_CONTENT_LENGTH", "4000000" if IS_VERCEL else "26214400"))
+MAX_IMAGE_PIXELS = int(os.environ.get("SHIELDMASK_MAX_IMAGE_PIXELS", "10000000" if IS_VERCEL else "50000000"))
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+
+
+def _check_image_dimensions(image: Image.Image) -> None:
+    if image.width < 1 or image.height < 1 or image.width * image.height > MAX_IMAGE_PIXELS:
+        raise ValueError("Image dimensions exceed the processing limit.")
+
+
+def _validate_uploaded_document(raw_bytes: bytes) -> None:
+    if is_pdf_bytes(raw_bytes):
+        try:
+            if get_pdf_page_count(raw_bytes) < 1:
+                raise ValueError("PDF contains no pages.")
+        except Exception as exc:
+            raise ValueError("Invalid PDF.") from exc
+        return
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as image:
+            if image.format not in {"BMP", "GIF", "JPEG", "PNG", "TIFF", "WEBP"}:
+                raise ValueError("Unsupported image format.")
+            _check_image_dimensions(image)
+            image.verify()
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValueError("Unsupported or invalid document. Upload a PDF or supported image.") from exc
 
 
 def _pil_to_data_url(img: Image.Image, fmt: str = "PNG") -> str:
@@ -51,19 +80,26 @@ def _data_url_to_pil(data_url: str) -> Image.Image:
         _, b64 = data_url.split(",", 1)
     else:
         b64 = data_url
-    raw = base64.b64decode(b64)
-    img = Image.open(io.BytesIO(raw))
-    img = ImageOps.exif_transpose(img)
-    return img.convert("RGB")
+    raw = base64.b64decode(b64, validate=True)
+    with Image.open(io.BytesIO(raw)) as opened:
+        _check_image_dimensions(opened)
+        img = ImageOps.exif_transpose(opened)
+        return img.convert("RGB")
 
 
 def _load_image_from_bytes(raw_bytes: bytes, page: int = 0) -> tuple[Image.Image, int, bool]:
     if is_pdf_bytes(raw_bytes):
-        img, total = render_pdf_page(raw_bytes, page_index=page, dpi=200)
+        img, total = render_pdf_page(raw_bytes, page_index=page, dpi=200, max_pixels=MAX_IMAGE_PIXELS)
         return img, total, True
-    img = Image.open(io.BytesIO(raw_bytes))
-    img = ImageOps.exif_transpose(img)
-    return img.convert("RGB"), 1, False
+    with Image.open(io.BytesIO(raw_bytes)) as opened:
+        _check_image_dimensions(opened)
+        img = ImageOps.exif_transpose(opened)
+        return img.convert("RGB"), 1, False
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def handle_upload_too_large(_error: RequestEntityTooLarge):
+    return jsonify({"error": "The request exceeds the configured size limit."}), 413
 
 
 def _resize_if_huge(img: Image.Image, max_side: int = 2000) -> Image.Image:
@@ -93,12 +129,21 @@ def favicon():
 @app.route("/api/health")
 def health():
     langs = get_installed_ocr_languages()
+    ocr_engine = (
+        "Windows Offline OCR (WinRT)"
+        if HAS_WINOCR
+        else "RapidOCR (ONNX Runtime)"
+        if HAS_RAPIDOCR
+        else "Tesseract"
+        if HAS_TESSERACT
+        else "unavailable"
+    )
     return jsonify(
         {
             "status": "ok",
-            "local_only": True,
-            "ocr_available": HAS_WINOCR,
-            "ocr_engine": "Windows Offline OCR (WinRT)" if HAS_WINOCR else "unavailable",
+            "local_only": not IS_VERCEL,
+            "ocr_available": HAS_OCR,
+            "ocr_engine": ocr_engine,
             "ocr_languages": langs,
             "tesseract_available": HAS_TESSERACT,
             "yunet_face_detector": HAS_YUNET,
@@ -143,7 +188,13 @@ def detect():
     if not f or not f.filename:
         return jsonify({"error": "Empty filename."}), 400
 
-    raw_bytes = f.read()
+    safe_filename = secure_filename(f.filename) or "document"
+    try:
+        raw_bytes = f.stream.read(MAX_UPLOAD_BYTES + 1)
+    finally:
+        f.close()
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        return jsonify({"error": "The uploaded file exceeds the configured size limit."}), 413
     if not raw_bytes:
         return jsonify({"error": "Uploaded file is empty."}), 400
 
@@ -158,13 +209,14 @@ def detect():
     ocr_lang = request.form.get("ocr_lang", "auto").strip() or "auto"
 
     try:
+        _validate_uploaded_document(raw_bytes)
         meta = {"has_exif": False, "exif_tags": 0, "info_keys": [], "format": "PDF", "mode": "RGB"}
         if not is_pdf_bytes(raw_bytes):
             meta = extract_metadata_summary(raw_bytes)
         img, page_count, is_pdf = _load_image_from_bytes(raw_bytes, page=page)
         img = _resize_if_huge(img, max_side=2000)
-    except Exception as exc:
-        return jsonify({"error": f"Could not read file: {exc}"}), 400
+    except (OSError, ValueError, RuntimeError):
+        return jsonify({"error": "Could not read this document. Check its format and size."}), 400
 
     detection = detect_sensitive_regions(
         img,
@@ -176,7 +228,7 @@ def detect():
 
     return jsonify(
         {
-            "filename": f.filename,
+            "filename": safe_filename,
             "is_pdf": is_pdf,
             "page": max(0, min(page, page_count - 1)),
             "page_count": page_count,
@@ -197,8 +249,8 @@ def verify():
 
     try:
         img = _data_url_to_pil(image_b64)
-    except Exception as exc:
-        return jsonify({"error": f"Invalid image data: {exc}"}), 400
+    except Exception:
+        return jsonify({"error": "Invalid image data."}), 400
 
     redacted = apply_redactions(
         img,
@@ -226,8 +278,8 @@ def rotate_image():
         img = _data_url_to_pil(image_b64)
         angle = -90 if direction == "cw" else 90
         rotated = img.rotate(angle, expand=True)
-    except Exception as exc:
-        return jsonify({"error": f"Could not rotate image: {exc}"}), 400
+    except Exception:
+        return jsonify({"error": "Could not rotate this image."}), 400
 
     detection = detect_sensitive_regions(
         rotated,
@@ -270,8 +322,8 @@ def direct_upload():
 
     try:
         img = _data_url_to_pil(image_b64)
-    except Exception as exc:
-        return jsonify({"error": f"Invalid image data: {exc}"}), 400
+    except Exception:
+        return jsonify({"error": "Invalid image data."}), 400
 
     redacted = apply_redactions(
         img,
@@ -338,8 +390,8 @@ def direct_upload():
                 "audit": audit,
             }
         )
-    except Exception as exc:
-        return jsonify({"ok": False, "error": f"Upload failed: {exc}", "audit": audit}), 502
+    except Exception:
+        return jsonify({"ok": False, "error": "Upload failed. Check the destination and try again.", "audit": audit}), 502
 
 
 @app.route("/api/export", methods=["POST"])
@@ -356,8 +408,8 @@ def export_file():
 
     try:
         img = _data_url_to_pil(image_b64)
-    except Exception as exc:
-        return jsonify({"error": f"Invalid image data: {exc}"}), 400
+    except Exception:
+        return jsonify({"error": "Invalid image data."}), 400
 
     redacted = apply_redactions(
         img,

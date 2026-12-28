@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import io
-from typing import List, Tuple
+from math import ceil
+from typing import List, Optional, Tuple
 
 import pymupdf
 from PIL import Image
@@ -21,7 +22,12 @@ def get_pdf_page_count(pdf_bytes: bytes) -> int:
         doc.close()
 
 
-def render_pdf_page(pdf_bytes: bytes, page_index: int = 0, dpi: int = 200) -> Tuple[Image.Image, int]:
+def render_pdf_page(
+    pdf_bytes: bytes,
+    page_index: int = 0,
+    dpi: int = 200,
+    max_pixels: Optional[int] = None,
+) -> Tuple[Image.Image, int]:
     """Render a single PDF page to a PIL RGB Image. Returns (image, total_pages)."""
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     try:
@@ -31,6 +37,10 @@ def render_pdf_page(pdf_bytes: bytes, page_index: int = 0, dpi: int = 200) -> Tu
         idx = max(0, min(page_index, total - 1))
         page = doc[idx]
         zoom = dpi / 72.0
+        if max_pixels is not None:
+            output_pixels = ceil(page.rect.width * zoom) * ceil(page.rect.height * zoom)
+            if max_pixels < 1 or output_pixels > max_pixels:
+                raise ValueError("PDF page dimensions exceed the processing limit.")
         matrix = pymupdf.Matrix(zoom, zoom)
         pix = page.get_pixmap(matrix=matrix, alpha=False)
         img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)

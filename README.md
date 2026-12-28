@@ -1,8 +1,8 @@
 # ShieldMask — Pre-Upload Sensitive Data Masker
 
-**ShieldMask** is a **100% local, offline** web studio that automatically detects and irreversibly masks sensitive information on documents (such as Indian PAN cards, e-PANs, IDs, and KYC forms) **before you upload them anywhere**.
+**ShieldMask** is a web studio that detects and irreversibly masks sensitive information on documents (such as Indian PAN cards, e-PANs, IDs, and KYC forms) before you share them.
 
-No images, PDFs, or text ever leave your machine or get saved to disk.
+Local runs process uploads in memory on your machine. A Vercel deployment processes uploads in a temporary serverless function; it does not persist uploaded files, but documents are transmitted to Vercel to be processed.
 
 ---
 
@@ -23,7 +23,7 @@ No images, PDFs, or text ever leave your machine or get saved to disk.
 
 ## Quick Start (Windows)
 
-Double-click **`run.bat`**, or run in PowerShell:
+Use Python 3.12 for the same RapidOCR dependencies used on Vercel. Double-click **`run.bat`**, or run in PowerShell:
 
 ```powershell
 .\.venv\Scripts\python.exe app.py
@@ -54,11 +54,13 @@ You don't need a real PAN card to test ShieldMask. Click any of the **Quick Demo
 
 ```text
 project/
-├── app.py                   # Local Flask server & in-memory REST API
+├── app.py                   # Flask application, local server & REST API
 ├── run.bat                  # One-click Windows launcher
 ├── requirements.txt
+├── .python-version          # Python runtime used by Vercel
+├── vercel.json              # Function asset and duration configuration
 ├── redactor/
-│   ├── detector.py          # WinRT offline OCR, PII regex, QR, face/portrait & signature detection
+│   ├── detector.py          # WinOCR/RapidOCR, PII regex, QR, face/portrait & signature detection
 │   ├── masker.py            # Blackout / pixelate / blur redaction + EXIF stripping
 │   ├── pdf_utils.py         # PyMuPDF page rendering & flattened PDF export
 │   └── sample_gen.py        # Synthetic PAN / e-PAN / KYC sample generators
@@ -82,7 +84,18 @@ project/
 
 ## Privacy Note
 
-- Server binds strictly to `127.0.0.1` (localhost only).
-- Uploaded files are processed in RAM (`io.BytesIO`) and never written to disk.
-- OCR uses Windows' built-in offline `Windows.Media.Ocr` engine via `winocr`.
+- The local server binds strictly to `127.0.0.1` (localhost only).
+- ShieldMask does not persist uploads; multipart buffers are closed after reading. Hosting frameworks may use short-lived temporary buffers.
+- Windows uses the isolated `winocr` worker. Linux/Vercel uses RapidOCR with ONNX Runtime; Tesseract is an optional fallback when installed.
 - Always click **Run Security Audit** and visually inspect your document before uploading anywhere.
+
+## Deploy to Vercel
+
+The existing root-level `app.py` exports the Flask `app` entry point. Vercel uses the Python 3.12 runtime from `.python-version`; `winocr` is installed only on Windows and is excluded from Linux dependency resolution.
+
+1. Push this repository to GitHub and import it in Vercel, keeping the project root at the repository root.
+2. Leave the build and install commands at their defaults; Vercel detects Flask from `requirements.txt`.
+3. Deploy, then check `/api/health` and upload a small synthetic sample.
+4. Configure `SHIELDMASK_MAX_CONTENT_LENGTH` and `SHIELDMASK_MAX_IMAGE_PIXELS` only if you need lower limits. Defaults are 4,000,000 request bytes and 10,000,000 image pixels on Vercel; local defaults remain 25 MiB and 50 million pixels.
+
+Vercel Functions accept request bodies up to 4.5 MB by default and responses up to 4.5 MB. ShieldMask applies a lower request cap to leave room for multipart framing. OCR, rendering, and full-image data URLs can still exceed function duration, memory, or response limits for complex documents. Large scans or multi-page bulk processing should use direct-to-object-storage uploads (for example, Vercel Blob) and a separate worker/queue; do not treat serverless temporary disk as durable storage. `vercel.json` sets a 60-second function duration, subject to the plan's limits.
