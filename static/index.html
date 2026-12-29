@@ -21,8 +21,8 @@
           <div class="brand-name">ShieldMask</div>
           <div class="brand-sub">Pre-Upload Document Redactor</div>
         </div>
-        <span class="privacy-pill" id="privacyPill" title="All OCR, QR, and face detection runs offline on your computer">
-          <span class="dot"></span> 100% Local · Offline
+        <span class="privacy-pill" id="privacyPill" title="Files are processed by the ShieldMask hosted server.">
+          <span class="dot"></span> Secure Server Processing
         </span>
       </div>
 
@@ -179,13 +179,13 @@
             <p>
               Automatically detects &amp; hides <strong>PAN number</strong>, <strong>Aadhaar number</strong>,
               <strong>Name</strong>, <strong>DOB</strong>, <strong>Photo / Face</strong>,
-              <strong>QR Code</strong>, and <strong>Signature</strong> — completely offline.
+              <strong>QR Code</strong>, and <strong>Signature</strong> — processed on the hosted server.
             </p>
             <div class="dropzone-actions">
               <button class="btn btn-primary" id="btnDropSelect">Choose File</button>
               <button class="btn btn-secondary" data-sample="classic">Try Synthetic PAN Card</button>
             </div>
-            <div class="dropzone-foot">Supports PNG, JPG, WEBP, BMP, TIFF, and PDF · Never leaves your device</div>
+            <div class="dropzone-foot">Supports PNG, JPG, WEBP, BMP, TIFF, and PDF · Files are sent to the hosted server for processing</div>
           </div>
 
           <!-- Canvas Container -->
@@ -294,7 +294,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script>
-  window.SHIELDMASK_API_URL = "";
+  window.SHIELDMASK_API_URL = "https://shieldmask-backend.onrender.com";
 </script>
 <script src="/static/app.js?v=6"></script>
 </body>
