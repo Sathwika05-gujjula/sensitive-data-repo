@@ -1,6 +1,13 @@
 (() => {
   "use strict";
 
+    // Backend URL: empty for local Flask development.
+  const API_BASE = (window.SHIELDMASK_API_URL || "").replace(/\/+$/, "");
+
+  function apiUrl(path) {
+    return `${API_BASE}${path}`;
+  }
+
   const CATEGORY_TAGS = {
     pan: "PAN MASKED",
     name: "NAME MASKED",
@@ -189,7 +196,7 @@
   // ---- API Helpers ----
   async function checkHealth() {
     try {
-      const res = await fetch("/api/health");
+      const res = await fetch(apiUrl("/api/health"));
       const data = await res.json();
       if (data.ocr_available) {
         const langs = data.ocr_languages || [];
@@ -226,7 +233,7 @@
   async function loadSample(kind) {
     setLoading(true, "Generating synthetic sample & running local detection…");
     try {
-      const res = await fetch(`/api/sample/${kind}`);
+      const res = await fetch(apiUrl(`/api/sample/${kind}`));
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to load sample");
       state.uploadedFile = null;
@@ -250,7 +257,7 @@
       fd.append("mask_all_numbers", String(el.optMaskNumbers.checked));
       fd.append("ocr_lang", el.optOcrLang.value || "auto");
 
-      const res = await fetch("/api/detect", { method: "POST", body: fd });
+     const res = await fetch(apiUrl("/api/detect"), { method: "POST", body: fd });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Detection failed");
 
@@ -330,7 +337,7 @@
     if (!state.imageDataUrl) return;
     setLoading(true, "Auditing masked image (re-scanning OCR & QR decoder)…");
     try {
-      const res = await fetch("/api/verify", {
+      const res = await fetch(apiUrl("/api/verify"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -376,7 +383,7 @@
     const fmt = el.exportFormat.value;
     setLoading(true, `Rendering clean metadata-free ${fmt.toUpperCase()}…`);
     try {
-      const res = await fetch("/api/export", {
+      const res = await fetch(apiUrl("/api/export"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1026,7 +1033,7 @@
     if (!state.imageDataUrl) return;
     setLoading(true, `Rotating image ${direction === "cw" ? "90° right" : "90° left"} & re-scanning…`);
     try {
-      const res = await fetch("/api/rotate", {
+      const res = await fetch(apiUrl("/api/rotate"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1080,7 +1087,7 @@
     el.duResult.className = "audit-result";
     el.duResult.textContent = "Verifying security & uploading masked copy…";
     try {
-      const res = await fetch("/api/direct-upload", {
+      const res = await fetch(apiUrl("/api/direct-upload"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

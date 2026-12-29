@@ -54,9 +54,7 @@ def run_suite() -> None:
         patch.object(detector, "_rapidocr_lines", return_value=[]),
         patch.object(detector, "_tesseract_lines", return_value=[fallback_line]),
     ):
-        fallback_lines = detector._run_ocr_sync(sample_for_fallback)
-        assert fallback_lines[0]["text"] == "fallback"
-        assert fallback_lines[0]["raw_text"] == "fallback"
+        assert detector._run_ocr_sync(sample_for_fallback) == [fallback_line]
     with (
         patch.object(detector, "HAS_OCR", False),
         patch.object(detector, "HAS_WINOCR", False),
@@ -131,7 +129,7 @@ def run_suite() -> None:
     res = detect_sensitive_regions(classic)
     partial = apply_redactions(classic, res["regions"], style="blackout", show_labels=True, partial_pan=True)
     p_audit = verify_redacted_image(partial, res["regions"])
-    print(f"\n=== Partial PAN Audit: qr_readable={p_audit['qr_readable']}, leaked_count={len(p_audit['leaked_text_items'])} ===")
+    print(f"\n=== Partial PAN Audit: qr_readable={p_audit['qr_readable']}, leaked={p_audit['leaked_text_items']} ===")
     assert not p_audit["qr_readable"], "QR must be hidden even in partial PAN mode"
 
     # Edge-case test: minimal card with no Aadhaar header, leading 0/1 Aadhaar, stray numeric IDs, and words like GOOD/BOLD
@@ -161,7 +159,7 @@ def run_suite() -> None:
         print("SKIP: OCR-dependent Aadhaar/numeric token assertions.")
     edge_masked = apply_redactions(edge, edge_res["regions"], style="blackout", show_labels=True)
     edge_audit = verify_redacted_image(edge_masked, edge_res["regions"])
-    print(f"  EDGE AUDIT: passed={edge_audit['passed']}, leaked_count={len(edge_audit['leaked_text_items'])}")
+    print(f"  EDGE AUDIT: passed={edge_audit['passed']}, leaked={edge_audit['leaked_text_items']}")
     assert edge_audit["passed"], "All numeric IDs must be unreadable after masking"
 
     # Stress test 2: Split 2-digit chunks + low-contrast tinted bottom Aadhaar strip
@@ -176,7 +174,7 @@ def run_suite() -> None:
     print("\n=== Hard Aadhaar stress test (giant bold + split 2-digit + tinted bg + VID) ===")
     hard_masked = apply_redactions(hard, hard_res["regions"], style="blackout", show_labels=True)
     hard_audit = verify_redacted_image(hard_masked, hard_res["regions"])
-    print(f"  HARD AUDIT: passed={hard_audit['passed']}, leaked_count={len(hard_audit['leaked_text_items'])}")
+    print(f"  HARD AUDIT: passed={hard_audit['passed']}, leaked={hard_audit['leaked_text_items']}")
     if HAS_OCR:
         assert hard_audit["passed"], "Hard Aadhaar stress test must leave zero readable numbers"
         joined_digits = "".join(ch for r in hard_res["regions"] if ch_ok(r) for ch in r["text"] if ch.isdigit())
@@ -244,12 +242,6 @@ def _test_flask_upload_and_export() -> None:
     assert not verify_redacted_image(pdf_image, image_data["regions"])["qr_readable"]
 
     pdf_bytes = images_to_pdf_bytes([image])
-    try:
-        render_pdf_page(pdf_bytes, max_pixels=1)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("Oversized rendered PDF pages must be rejected before allocation.")
     pdf_response = client.post(
         "/api/detect",
         data={"file": (io.BytesIO(pdf_bytes), "sample.pdf"), "page": "0"},

@@ -44,6 +44,31 @@ IS_VERCEL = os.environ.get("VERCEL") == "1"
 MAX_UPLOAD_BYTES = int(os.environ.get("SHIELDMASK_MAX_CONTENT_LENGTH", "4000000" if IS_VERCEL else "26214400"))
 MAX_IMAGE_PIXELS = int(os.environ.get("SHIELDMASK_MAX_IMAGE_PIXELS", "10000000" if IS_VERCEL else "50000000"))
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+# Approved destinations for direct uploads.
+ALLOWED_UPLOAD_HOSTS = {
+    host.strip().lower()
+    for host in os.environ.get(
+        "SHIELDMASK_ALLOWED_UPLOAD_HOSTS", ""
+    ).split(",")
+    if host.strip()
+}
+# Allow requests from the deployed Vercel frontend.
+FRONTEND_ORIGIN = os.environ.get(
+    "SHIELDMASK_FRONTEND_ORIGIN", ""
+).rstrip("/")
+
+
+@app.after_request
+def add_cors_headers(response):
+    origin = request.headers.get("Origin")
+
+    if FRONTEND_ORIGIN and origin == FRONTEND_ORIGIN:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        response.headers["Vary"] = "Origin"
+
+    return response
 
 
 def _check_image_dimensions(image: Image.Image) -> None:
@@ -312,11 +337,34 @@ def direct_upload():
     base_name = os.path.splitext(os.path.basename(str(payload.get("filename", "document"))))[0]
     safe_base = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in base_name) or "document"
 
+    
     parsed = urlparse(target_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return jsonify({"error": "Please enter a valid http:// or https:// upload URL."}), 400
+
+    try:
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return jsonify({"error": "Invalid destination URL or port."}), 400
+
+    if (
+        parsed.scheme != "https"
+        or not hostname
+        or parsed.username
+        or parsed.password
+        or port not in (None, 443)
+    ):
+        return jsonify({
+            "error": "Please enter a valid HTTPS upload URL."
+        }), 400
+
+    if hostname not in ALLOWED_UPLOAD_HOSTS:
+        return jsonify({
+            "error": "This destination website is not approved for direct uploads."
+        }), 403
+
     if method not in ("POST", "PUT"):
         return jsonify({"error": "Method must be POST or PUT."}), 400
+
     if not image_b64:
         return jsonify({"error": "Missing image data."}), 400
 
@@ -373,12 +421,14 @@ def direct_upload():
 
     try:
         resp = http_requests.request(
-            method,
-            target_url,
-            files={field_name: (out_name, data, mime)},
-            headers=headers,
-            timeout=30,
-        )
+    method,
+    target_url,
+    files={field_name: (out_name, data, mime)},
+    headers=headers,
+    timeout=30,
+    allow_redirects=False,
+)
+        
         preview = (resp.text or "")[:400]
         return jsonify(
             {

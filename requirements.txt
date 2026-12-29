@@ -7,3 +7,4 @@ pymupdf>=1.25.0,<2.0
 requests>=2.31.0,<3.0
 rapidocr-onnxruntime>=1.4.4,<2.0; python_version < "3.13"
 winocr==0.0.15; sys_platform == "win32"
+gunicorn
