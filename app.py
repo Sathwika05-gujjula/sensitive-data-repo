@@ -41,6 +41,11 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="/static")
 IS_VERCEL = os.environ.get("VERCEL") == "1"
+IS_HOSTED = (
+    IS_VERCEL
+    or os.environ.get("RENDER", "").lower() == "true"
+    or os.environ.get("SHIELDMASK_HOSTED") == "1"
+)
 MAX_UPLOAD_BYTES = int(os.environ.get("SHIELDMASK_MAX_CONTENT_LENGTH", "4000000" if IS_VERCEL else "26214400"))
 MAX_IMAGE_PIXELS = int(os.environ.get("SHIELDMASK_MAX_IMAGE_PIXELS", "10000000" if IS_VERCEL else "50000000"))
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
@@ -166,7 +171,8 @@ def health():
     return jsonify(
         {
             "status": "ok",
-            "local_only": not IS_VERCEL,
+            "local_only": not IS_HOSTED,
+"processing_location": "server" if IS_HOSTED else "local",
             "ocr_available": HAS_OCR,
             "ocr_engine": ocr_engine,
             "ocr_languages": langs,
